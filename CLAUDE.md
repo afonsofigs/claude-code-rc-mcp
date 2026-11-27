@@ -187,25 +187,46 @@ node --env-file=.env server.js
   `turn <n> end` after the turn started says the same, believed only on a
   second poll (the log line can precede the turn's last transcript entry by a
   moment); so does a later input that opened another turn.
-- **`busy` is not the main conversation** - the status file says `busy` while
+- **`busy` covers background agents too** - the status file says `busy` while
   the main conversation runs a turn *and* while any background agent (local or
   remote agent, teammate, workflow) is unfinished, so a session whose main
   conversation is idle and would take a prompt looks the same as one mid-turn.
   The debug log tells them apart: the CLI logs every main-conversation turn as
   `[engine] turn <n> start` / `turn <n> end`, including notification turns and
-  one an Esc cuts short before any output (`ENGINE_GREP`, `parseEngine`). Without
-  such a line the transcript decides: a last turn with no ending is running
-  (`mainActivity`, which has unit tests of its own for that path). The state is
-  `idle` / `waiting` / `turn` (with `notification`) / `background`, and the
-  number of unfinished agents is `pendingBackgroundAgentCount` on the last
-  `system`/`turn_duration` entry. `list_sessions` shows `background` as
+  one an Esc cuts short before any output (`ENGINE_GREP`, `parseEngine`). The
+  CLI rotates the log at 10 MiB into `<id>.debug.1`, so both are read, oldest
+  first (`engineLogs`), and both are removed on launch. Without such a line
+  the transcript decides: a turn opened after the last `turn_duration` entry is
+  running; on a CLI that does not tag turn openings, a last turn with no ending
+  is (`mainActivity`, which has unit tests of its own for both paths, and one
+  that runs the actual shell fragment over the fixtures). The fallback reads a
+  turn an Esc cut short before any output as running, so a turn it infers
+  (`inferred`) gets one Esc in `interruptTurn` and no second one, which on an
+  idle prompt would open the rewind menu; the prompt then goes in anyway, and
+  a turn still running folds it in. With the debug log, busy and no turn
+  running is `background`: every main-conversation turn is an engine turn,
+  slash commands such as /compact included (seen as `turn 18` in a real log).
+  The fallback has no such certainty, so there it is `background` only when
+  the last `turn_duration` counted unfinished agents or workflows, and an
+  `inferred` turn otherwise. That count (`pendingBackgroundAgentCount` +
+  `pendingWorkflowCount`) leaves out remote agents and teammates, and a turn
+  an Esc cut short records none, so elsewhere it only words the reply (0 reads
+  "background agents or tasks"). A busy session read without engine lines is
+  logged once per session (`console.warn`), since that is how a CLI that
+  changed them would show. Only the known tags count as from elsewhere
+  (`task-notification`, `peer`): an unknown one from a newer CLI is taken for
+  a prompt. The state is `idle` / `waiting` / `turn` (with `notification`) /
+  `background`. `list_sessions` shows `background` as
   `working in the background: … main conversation idle and accepting prompts`:
   it still starts with `working`, which the monitoring routine reads as busy.
 - **Notifications open turns of their own** - when a background agent (or
   shell) finishes, the CLI injects a user entry with `origin.kind:
   "task-notification"` (`turnOrigin: "task_notification"`) and runs a turn on
   it; prompts carry `origin.kind: "human"`, and untagged entries (older CLIs)
-  count as human (`isHuman`). Inputs written milliseconds apart (a prompt and a
+  count as human (`isHuman`). A message another agent sends (`SendMessage`)
+  opens a turn as well, on a user entry marked `isMeta` with `origin.kind` and
+  `turnOrigin` "peer", which the chain keeps for that reason (`opensAsOther`);
+  `turnOrigin: "sdk"` (`claude -p`) is a prompt. Inputs written milliseconds apart (a prompt and a
   notification dequeued together, the two notices a stop sends) make one turn
   (`opensTurn`, `BATCH_MS`); a prompt right after another with no reply in
   between is a new turn, since the earlier one was cut short.
@@ -220,10 +241,22 @@ node --env-file=.env server.js
   a slash command, not a `tool_result`, a command's output, an interrupt marker
   or a notification - or a human `queued_command` attachment), and runs until
   the next input opens another turn; the turns after it are `later`, for the
-  notes `get_reply` adds (`afterNotes`). No such entry means the prompt has not
+  notes `get_reply` adds (`afterNotes`: background agents still running, the
+  last notification turn, later prompts). No such entry means the prompt has not
   been picked up yet, not that there is nothing to report. `<id>.pending` holds
   the mark, the transcript's line count before the paste and the conversation
-  id, so `get_reply` reads from where the turn started however much came after.
+  id, so `get_reply` reads from where the turn started. A read that starts
+  there (`fromPaste`) takes "no prompt in view" at face value: a notification
+  turn can end in it before the queued prompt comes out. Each read is a page
+  of at most `MAX_READ_LINES` / `MAX_READ_BYTES` (`readPage`), its lines
+  numbered by `awk` and without the `api-request*` ones, which hold nothing
+  read here; pages follow one another with no pause, and nothing but an
+  ending is judged until the read has caught up with the file (else a long
+  turn's first page would read as cut short), within `READ_BUDGET_MS` past the
+  deadline; only the entries a turn is judged on are kept. The turn is always
+  read from its start, and the cursor never moves back. The notes after an
+  answer cover what was read by the time it was found. The send mark has milliseconds, since the first prompt after it is the
+  anchor.
 - **A prompt pasted into a running turn is folded into it** - the CLI queues
   it; at the turn's next tool boundary it becomes a `queued_command` attachment
   (`{type, prompt, commandMode: "prompt", origin: {kind: "human"}}`) in that
@@ -237,27 +270,41 @@ node --env-file=.env server.js
   a `turn` (`interruptTurn`), once, and again only if it plainly did not take
   after 4s, because a second Esc on an idle prompt opens the rewind menu.
   Background agents survive the Esc. Not for `background` (the main
-  conversation is free) nor for a turn a notification opened: the prompt goes
-  in without an Esc and that turn answers it, where an Esc would cut short the
-  main conversation's work on the agent's result.
+  conversation is free) nor for a turn a notification or a peer message
+  opened: the prompt goes in without an Esc and that turn answers it, where an
+  Esc would cut short the main conversation's work on the agent's result. A
+  notification turn that opens as the interrupted turn ends gets no Esc either
+  (`stillRunning` with `notifications: false`).
 - **An early Esc hands the prompt back** - an Esc that catches a turn before
   its first output leaves no ending in the transcript and puts the prompt back
   in the input box, where the next paste would be appended to it. So after an
-  Esc, a last turn opened by a prompt with no assistant entry at all
-  (`restoredDraft`) is erased from the box with ctrl+u / backspace pairs
-  counted from its length (`clearDraftKeys`; both keys do nothing on an empty
-  box). ctrl+l (`chat:clearInput`) only clears the screen, and ctrl+s
-  (`chat:stash`) would bring the draft back after the next prompt.
+  Esc, the prompt of a last turn with no assistant entry at all
+  (`restoredDraft`; the turn may also hold a notification that came with it) is
+  erased from the box with ctrl+u / backspace pairs counted from its length
+  (`clearDraftPairs`; both keys do nothing on an empty box), sent with
+  `send-keys -N`, since one send-keys command takes some 1,500 keys at most; a
+  failure is an error, so nothing is pasted on top. ctrl+l (`chat:clearInput`)
+  only clears the screen, and ctrl+s (`chat:stash`) would bring the draft back
+  after the next prompt.
 - **interrupt_session stops background agents with the CLI's own shortcut** -
   ctrl+x ctrl+k, twice within 3s (`stopBackgroundAgents`), as there is no other
   way from outside; `keep_background_agents` skips it. It stops agents and the
   shells they started, keeps the main conversation's background shells, empties
   the prompt queue, turns off Artifact comment auto-replies for the rest of the
-  session, logs `system`/`agents_killed` and opens a notification turn, which
-  gets `NOTIFY_GRACE_MS` before an Esc. Done when the main conversation reads
-  idle twice in a row. Which shells stopped and which survive is a diff of the
-  claude process's `bash -c … eval '<command>'` children before and after
-  (`parseShells`).
+  session, logs `system`/`agents_killed` and opens a notification turn; each
+  notification turn (by its engine turn number) gets `NOTIFY_GRACE_MS` before
+  an Esc, and a turn someone's prompt opens meanwhile (read so on two polls of
+  the same turn) is left alone and the stop reported as unconfirmed, as is a
+  session that exits or loses its status file. Done when the main conversation reads idle
+  twice in a row, or failed after `STOP_WAIT_MS`. The shells that ended and
+  those still running are a diff of the claude process's own `bash -c … eval
+  '<command>'` children (`ps --ppid`) before and after (`parseShells`; the CLI
+  quotes a `'` inside the command as `'"'"'`, and the `< /dev/null` is not
+  always there); the ended ones are normally the agents' own, and the reply
+  words it that way.
+- **SSH output is decoded as a stream** - `setEncoding("utf8")` on the exec
+  stream: decoding each chunk on its own mangles a character split across two
+  chunks, and the transcript line holding it is then dropped as broken JSON.
 - **Not running is recoverable** - `send_prompt` / `get_reply` resume a disconnected
   or crashed conversational session first (`openConversation`): `claude --rc <name>
   --resume <uuid>` in a tmux session of the same name, so the id and even the

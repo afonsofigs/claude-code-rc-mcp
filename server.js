@@ -268,7 +268,12 @@ class OAuthProvider {
  * A connection per call keeps the server stateless and avoids stale sockets;
  * the tool calls are infrequent enough that pooling adds no real benefit.
  */
+// The tests run the remote side here, through a local shell.
+let execForTests = null;
+const setExecForTests = (fn) => { execForTests = fn; };
+
 function sshExec(command, { timeoutMs = 20000 } = {}) {
+  if (execForTests) return execForTests(command, { timeoutMs });
   return new Promise((resolve, reject) => {
     const conn = new SSHClient();
     let stdout = "";
@@ -281,10 +286,14 @@ function sshExec(command, { timeoutMs = 20000 } = {}) {
     conn.on("ready", () => {
       conn.exec(command, (err, stream) => {
         if (err) { clearTimeout(timer); return finish(reject, err); }
+        // Decoded as a stream: a UTF-8 character split across two chunks would
+        // otherwise come out mangled, and the transcript line holding it be dropped.
+        stream.setEncoding("utf8");
+        stream.stderr.setEncoding("utf8");
         stream
           .on("close", (code) => { clearTimeout(timer); finish(resolve, { code, stdout, stderr }); })
-          .on("data", (d) => { stdout += d.toString(); })
-          .stderr.on("data", (d) => { stderr += d.toString(); });
+          .on("data", (d) => { stdout += d; })
+          .stderr.on("data", (d) => { stderr += d; });
       });
     });
     conn.on("error", (err) => { clearTimeout(timer); finish(reject, err); });
@@ -518,10 +527,11 @@ const activitySections = (S, id, section) =>
   `SID=$( { [ -n "$P" ] && cat ${CLAUDE_DIR}/sessions/"\${P%% *}".json; cat ${S}/${id}.meta; } 2>/dev/null | ` +
   `grep -o '"sessionId": *"[0-9a-f-]\\{36\\}"' | head -n 1 | grep -o '[0-9a-f-]\\{36\\}'); ` +
   `TR=; if [ -n "$SID" ]; then ${transcriptLookup(S, id)} fi; ` +
-  section("ENGINE") + `${ENGINE_GREP} ${S}/${id}.debug 2>/dev/null | tail -n 1; ` +
+  section("ENGINE") + `${ENGINE_GREP} ${engineLogs(S, id)} 2>/dev/null | tail -n 1; ` +
   section("STARTS") + `[ -n "$TR" ] && grep -a '"turnOrigin":"' "$TR" | tail -n 5; ` +
   section("DURATIONS") + `[ -n "$TR" ] && grep -a '"subtype":"turn_duration"' "$TR" | tail -n 5; ` +
-  section("TAIL") + `[ -n "$TR" ] && ! ${ENGINE_GREP} -q ${S}/${id}.debug 2>/dev/null && tail -n 40 "$TR"; true; `;
+  section("TAIL") + `[ -n "$TR" ] && ! ${ENGINE_GREP} -q ${engineLogs(S, id)} 2>/dev/null && ` +
+  `tail -n 200 "$TR" | grep -av '^{"type":"api-request' | tail -n 60; true; `;
 
 const activityOf = (live, out) =>
   mainActivity({
@@ -557,23 +567,34 @@ async function lastConversation(id) {
 /**
  * Press Esc until the main conversation stops running a turn or showing a
  * dialog - what the stop button does to the turn. Background agents are left
- * alone: an Esc does not touch them, and the status file stays `busy` while
- * they run, so the main conversation is judged by mainActivity, not by that.
+ * alone: an Esc does not touch them. The status file stays `busy` while they
+ * run, so mainActivity is what says whether the main conversation still is.
  * One press is given time to land before another: on an idle prompt a second
  * Esc opens the rewind menu, so it only goes out if the first plainly did not
  * take (a dialog on top of a running turn closes one layer per press).
+ *
+ * A turn a notification opened only counts with `notifications`: before a
+ * send, one that opens as the interrupted turn ends is left to take the
+ * prompt, which is what send_prompt does with such a turn anyway.
  *
  * An Esc that catches a turn before its first output hands the prompt back to
  * the input box, where the next paste would be appended to it, so that prompt
  * is erased afterwards (clearRestoredDraft).
  */
-const stillRunning = (state) => ["waiting", "turn"].includes(state.activity?.state);
+const stillRunning = (state, { notifications = true } = {}) =>
+  state.activity?.state === "waiting" ||
+  (state.activity?.state === "turn" && (notifications || !state.activity.notification));
 
-async function interruptTurn(S, id, state) {
+async function interruptTurn(S, id, state, { notifications = true } = {}) {
   const deadline = Date.now() + 15000;
   let pressedAt = 0;
-  while (stillRunning(state)) {
+  while (stillRunning(state, { notifications })) {
     if (Date.now() >= deadline) return { done: false, state };
+    // A turn the debug log does not show may be over already (one an Esc cut
+    // short reads as running then): one press, and no second one, which on an
+    // idle prompt would open the rewind menu. A prompt pasted into a turn
+    // that is still running is folded into it, and its answer still found.
+    if (pressedAt && state.activity?.inferred && Date.now() - pressedAt >= 2000) break;
     if (Date.now() - pressedAt >= 4000) {
       await sshExec(`tmux send-keys -t rc-${id} Escape`);
       pressedAt = Date.now();
@@ -582,7 +603,7 @@ async function interruptTurn(S, id, state) {
     state = await readState(S, id);
   }
   if (pressedAt) await clearRestoredDraft(S, id);
-  return { done: true, state };
+  return { done: true, state, assumed: stillRunning(state, { notifications }) };
 }
 
 /**
@@ -592,30 +613,35 @@ async function interruptTurn(S, id, state) {
  */
 function restoredDraft(entries) {
   const last = splitTurns(mainChain(entries)).findLast((t) => isInput(t[0]));
-  if (!last || !isHuman(last[0]) || last.some((e) => e.type === "assistant") || outcomeOf(last)) return null;
-  return textOf(last[0]);
+  if (!last || last.some((e) => e.type === "assistant") || outcomeOf(last)) return null;
+  // The turn may hold a notification that arrived with the prompt.
+  const prompt = last.findLast((e) => isInput(e) && isHuman(e));
+  return prompt ? textOf(prompt) : null;
 }
 
 /**
- * Keys that erase a draft of this length from Claude Code's input box, from
- * its end: ctrl+u empties the current screen line, backspace joins it to the
- * one above. The count assumes screen lines of 40 characters or more, and
- * errs on the side of too many - on an empty box both keys do nothing. (Its
- * `chat:clearInput`, ctrl+l, only clears the screen, and `chat:stash`, ctrl+s,
- * would put the draft back after the next prompt.)
+ * How many ctrl+u / backspace pairs erase a draft of this length from Claude
+ * Code's input box, from its end: ctrl+u empties the current screen line,
+ * backspace joins it to the one above. The count assumes screen lines of 40
+ * characters or more, and errs on the side of too many - on an empty box both
+ * keys do nothing. (Its `chat:clearInput`, ctrl+l, only clears the screen, and
+ * `chat:stash`, ctrl+s, would put the draft back after the next prompt.) They
+ * go out with `send-keys -N`: one send-keys command takes some 1,500 keys at
+ * most.
  */
-function clearDraftKeys(text) {
-  const pairs = Math.min(3000, (text.match(/\n/g) || []).length + Math.ceil(text.length / 40) + 5);
-  return Array(pairs).fill("C-u BSpace").join(" ");
+function clearDraftPairs(text) {
+  return Math.min(5000, (text.match(/\n/g) || []).length + Math.ceil(text.length / 40) + 5);
 }
 
 async function clearRestoredDraft(S, id) {
   const { out } = await sshSections((section) =>
     `P=$(tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null); ` + activitySections(S, id, section) +
-    section("LAST") + `[ -n "$TR" ] && tail -n 30 "$TR" | grep -av '^{"type":"api-request'; true`
+    section("LAST") + `[ -n "$TR" ] && tail -n 60 "$TR" | grep -av '^{"type":"api-request'; true`
   );
   const draft = restoredDraft(parseJsonl(out.LAST || ""));
-  if (draft) await sshExec(`tmux send-keys -t rc-${id} ${clearDraftKeys(draft)}`);
+  if (!draft) return null;
+  const r = await sshExec(`tmux send-keys -t rc-${id} -N ${clearDraftPairs(draft)} C-u BSpace`);
+  if (r.code !== 0) throw new Error(`could not erase the prompt the Esc handed back to the input box: ${r.stderr.trim()}`);
   return draft;
 }
 
@@ -623,9 +649,13 @@ async function clearRestoredDraft(S, id) {
  * The background shells a session is running, by its process tree: each Bash
  * tool call is a `bash -c` child of the claude process that sources a shell
  * snapshot and `eval`s the command, quoted. Background agents run inside that
- * process, so their shells are its children too.
+ * process, so their shells are its children too, and only its children are
+ * listed. A wrapper of another shape (a sandboxed shell, a newer CLI) lists
+ * no shell at all, which the reply then says.
  */
-const SHELL_EVAL_RE = /\/shell-snapshots\/snapshot-[^\s]*[\s\S]*?&& eval '((?:[^']|'\\'')*)' < \/dev\/null/;
+// A quote inside the command comes out as '"'"' (or '\''), and the `< /dev/null` is not always there.
+const SHELL_EVAL_RE = /\/shell-snapshots\/snapshot-[^\s]*[\s\S]*?&& eval '((?:[^']|'"'"'|'\\'')*)'(?: < \/dev\/null)?/;
+const unquoteEval = (s) => s.replace(/'"'"'|'\\''/g, "'");
 
 function parseShells(panePid, psText) {
   const procs = [];
@@ -644,13 +674,14 @@ function parseShells(panePid, psText) {
     .filter((p) => p.pid !== Number(panePid) && tree.has(p.pid) && isShell(p))
     // A shell started from inside another one is part of that one's command.
     .filter((p) => !(byPid.has(p.ppid) && isShell(byPid.get(p.ppid))))
-    .map((p) => ({ pid: p.pid, command: p.args.match(SHELL_EVAL_RE)[1].replace(/'\\''/g, "'") }));
+    .map((p) => ({ pid: p.pid, command: unquoteEval(p.args.match(SHELL_EVAL_RE)[1]) }));
 }
 
 async function backgroundShells(id) {
   const { out } = await sshSections((section) =>
-    section("PID") + `tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null; ` +
-    section("PS") + `ps -ww -e -o pid=,ppid=,args= 2>/dev/null; true`
+    `P=$(tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null); ` +
+    section("PID") + `echo "$P"; ` +
+    section("PS") + `[ -n "$P" ] && ps -ww -o pid=,ppid=,args= --ppid "$P" 2>/dev/null; true`
   );
   const pid = (out.PID || "").trim();
   return /^\d+$/.test(pid) ? parseShells(pid, out.PS) : [];
@@ -666,11 +697,15 @@ const shellList = (shells) =>
  * main conversation's background shells running. Claude Code also empties the
  * queue of pending prompts, turns off Artifact comment auto-replies for the
  * rest of the session, and reports the stop as a notification, which opens a
- * turn of its own: that one is given NOTIFY_GRACE_MS to end before an Esc.
- * Done when the main conversation is idle on two reads in a row - a
- * notification turn could open in between.
+ * turn of its own: each such turn is given NOTIFY_GRACE_MS to end before an
+ * Esc. A turn someone else's prompt opens meanwhile is left alone, and the
+ * stop reported as unconfirmed. Done when the main conversation is idle on
+ * two reads in a row - a notification turn could open in between - or after
+ * STOP_WAIT_MS. The shells that ended are those running before the stop and
+ * gone after it: normally the agents' own.
  */
 const NOTIFY_GRACE_MS = 15000;
+const STOP_WAIT_MS = 45000;
 const KILL_AGENTS = (id) => `tmux send-keys -t rc-${id} C-x C-k && sleep 0.6 && tmux send-keys -t rc-${id} C-x C-k`;
 
 async function stopBackgroundAgents(S, id, state) {
@@ -678,14 +713,21 @@ async function stopBackgroundAgents(S, id, state) {
   await sshExec(KILL_AGENTS(id));
   const started = Date.now();
   let retried = false;
-  let escaped = false;
-  let turnSince = null;
   let idleReads = 0;
-  while (Date.now() - started < 45000) {
+  // Notification turns seen, by their turn number in the debug log: when each
+  // was first seen, and whether it needed an Esc.
+  const turns = new Map();
+  let prompted = false;
+  let gone = false;
+  let promptTurn = null;
+  while (Date.now() - started < STOP_WAIT_MS) {
     await sleep(1000);
     state = await readState(S, id);
     const a = state.activity;
-    if (!state.alive || !a) break;
+    if (!state.alive || !a) {
+      gone = true;
+      break;
+    }
     if (a.state === "idle") {
       if (++idleReads >= 2) break;
       continue;
@@ -699,21 +741,39 @@ async function stopBackgroundAgents(S, id, state) {
       }
       continue;
     }
-    turnSince ??= Date.now();
-    if (!escaped && Date.now() - turnSince >= NOTIFY_GRACE_MS) {
+    const key = state.engine?.turn ?? "?";
+    // A prompt someone sent meanwhile is theirs to stop, so its turn is left
+    // be, and the stop is reported as unconfirmed. Read twice on the same
+    // turn: the entry that opened a notification turn can land a moment
+    // after the log line, and until then the turn reads as a prompt's.
+    if (a.state === "turn" && !a.notification && !a.inferred) {
+      if (promptTurn === key) {
+        prompted = true;
+        break;
+      }
+      promptTurn = key;
+      continue;
+    }
+    promptTurn = null;
+    if (!turns.has(key)) turns.set(key, { since: Date.now(), escaped: false });
+    const t = turns.get(key);
+    if (!t.escaped && Date.now() - t.since >= NOTIFY_GRACE_MS) {
       const r = await interruptTurn(S, id, state);
       state = r.state;
-      escaped = true;
+      t.escaped = true;
     }
   }
   const after = await backgroundShells(id);
   const alive = new Set(after.map((s) => s.pid));
   return {
-    stopped: state.activity?.state === "idle",
+    stopped: !gone && state.activity?.state === "idle",
+    prompted,
+    gone,
     state,
-    escaped,
+    notificationTurns: turns.size,
+    escaped: [...turns.values()].some((t) => t.escaped),
     survived: after,
-    died: before.filter((s) => !alive.has(s.pid)),
+    ended: before.filter((s) => !alive.has(s.pid)),
   };
 }
 
@@ -811,7 +871,7 @@ async function launchConversation(S, id, meta, { task = "", resume = false, trus
     remoteWrite(file("meta"), JSON.stringify(record)),
     remoteWrite(file("sys"), SESSION_SYSTEM_PROMPT),
     `: > ${file("log")}`,
-    `rm -f ${file("debug")}`,
+    `rm -f ${file("debug")} ${file("debug")}.1`,
   ];
   let args = `${resume ? " --resume" : " --session-id"} ${sid} --append-system-prompt "$(cat ${file("sys")})"`;
   if (task) {
@@ -1011,6 +1071,18 @@ const MAX_REPLY_CHARS = 24000;
 /** How far back `get_reply` looks when it has no cursor of its own. */
 const INITIAL_TAIL_LINES = 200;
 
+/**
+ * The most one poll reads. `get_reply` starts at the line where the last
+ * `send_prompt` pasted its prompt, which can be hours of transcript back - a
+ * busy one grows by megabytes an hour - and the server runs in a small pod.
+ * Past either cap the read goes on in pages from where it stopped, with no
+ * pause between them, so the prompt's turn is always read from its start; it
+ * stops as soon as that turn's ending is in.
+ */
+const MAX_READ_LINES = 3000;
+const MAX_READ_BYTES = 8 * 1024 * 1024;
+const READ_BUDGET_MS = 120000;
+
 /** Parse JSONL, ignoring anything that is not a complete object. */
 function parseJsonl(text) {
   const entries = [];
@@ -1046,7 +1118,8 @@ function textOf(e) {
 function mainChain(entries) {
   return entries.filter((e) => {
     if (!e || e.isSidechain) return false;
-    if (e.type === "user") return !e.isMeta && !e.isCompactSummary;
+    // A message from another agent (`turnOrigin: "peer"`) is logged as meta, and it opens a turn.
+    if (e.type === "user") return (!e.isMeta || opensAsOther(e)) && !e.isCompactSummary;
     if (e.type === "assistant") return e.message?.model !== "<synthetic>" || e.isApiErrorMessage === true;
     if (e.type === "attachment") return isQueuedPrompt(e);
     return e.type === "system" && e.subtype === "local_command";
@@ -1063,17 +1136,22 @@ function mainChain(entries) {
 const isQueuedPrompt = (e) =>
   e.type === "attachment" && e.attachment?.type === "queued_command" &&
   (e.attachment.commandMode ?? "prompt") === "prompt" &&
-  (e.attachment.origin?.kind ?? "human") === "human";
+  !["task-notification", "peer"].includes(e.attachment.origin?.kind);
 
 /**
  * Who opened a turn. Claude Code tags the entry with `origin.kind`: "human" for
  * a prompt (typed, pasted, or sent from claude.ai/code), "task-notification"
- * for the message it injects when a background agent or shell finishes, which
- * opens a turn of its own. An untagged entry (older CLIs) counts as human.
+ * for the message it injects when a background agent or shell finishes, and
+ * "peer" for a message another agent sent; the last two open turns of their
+ * own. `turnOrigin` says the same ("human", "sdk" for `claude -p`,
+ * "task_notification", "peer"). An untagged entry (older CLIs) counts as human.
  */
 const NOTIFICATION_RE = /^\s*<task-notification>/;
+const opensAsOther = (e) => ["task_notification", "peer"].includes(e.turnOrigin);
+// Only the kinds known to come from elsewhere count as such: an unknown tag
+// from a newer CLI is taken for a prompt, as every input was before.
 const isHuman = (e) =>
-  (e.origin?.kind ?? "human") === "human" && e.turnOrigin !== "task_notification" && !NOTIFICATION_RE.test(textOf(e));
+  !["task-notification", "peer"].includes(e.origin?.kind) && !opensAsOther(e) && !NOTIFICATION_RE.test(textOf(e));
 
 const COMMAND_OUTPUT_RE = /<(local-command|bash)-(stdout|stderr)>([\s\S]*?)<\/\1-\2>/g;
 const COMMAND_OUTPUT_START_RE = /^\s*<(local-command|bash)-(stdout|stderr)>/;
@@ -1169,16 +1247,19 @@ function outcomeOf(turn) {
  * that answers it. The turn runs until the next input opens another
  * (`superseded`); the ones after it are `later`, for the notes.
  */
-function turnAfter(entries, sinceIso) {
+function turnAfter(entries, sinceIso, { fromPaste = false } = {}) {
   const chain = mainChain(entries);
   let anchor;
   if (sinceIso) {
     anchor = chain.findIndex((e) => isPromptInput(e) && e.timestamp > sinceIso);
-    // No anchor is only "not started yet" if the window reaches back before the
-    // mark. When everything in view is already newer — a turn long enough to
-    // have pushed the prompt out of `get_reply`'s initial window — the turn has
-    // obviously started.
-    if (anchor === -1 && chain[0]?.timestamp <= sinceIso) return { outcome: null, startedAt: null, later: [] };
+    // No anchor is "not started yet" when the read began at the paste, or when
+    // the window reaches back before the mark. When a tail window holds only
+    // newer entries - a turn long enough to have pushed the prompt out of
+    // `get_reply`'s initial window - the turn has obviously started. A read
+    // from the paste can hold a turn that ended after it, such as one a
+    // notification opened while the prompt waited in the queue, so there the
+    // timestamps prove nothing.
+    if (anchor === -1 && (fromPaste || chain[0]?.timestamp <= sinceIso)) return { outcome: null, startedAt: null, later: [] };
   } else {
     anchor = chain.findLastIndex(isPromptInput);
   }
@@ -1208,7 +1289,13 @@ function turnAfter(entries, sinceIso) {
  * output, is logged as `[engine] turn <n> start` and `turn <n> end`. Only whole
  * lines in the log's own format count.
  */
-const ENGINE_GREP = `grep -aE '^[0-9TZ:.-]+ \\[DEBUG\\] \\[engine\\] turn [0-9]+ (start|end)( |$)'`;
+const ENGINE_GREP = `grep -ahE '^[0-9TZ:.-]+ \\[DEBUG\\] \\[engine\\] turn [0-9]+ (start|end)( |$)'`;
+
+/**
+ * The debug log and the part the CLI rotated out of it at 10 MiB, oldest
+ * first, so the last line found is the newest. Both are removed on launch.
+ */
+const engineLogs = (S, id) => `${S}/${id}.debug.1 ${S}/${id}.debug`;
 const ENGINE_TURN_RE = /^(\S+) \[DEBUG\] \[engine\] turn (\d+) (start|end)(?: |$)/;
 
 /** The last turn line of a debug log: { turn, running, at }, or null when there is none. */
@@ -1223,7 +1310,10 @@ function parseEngine(text) {
 
 /** Turn-closing entries carry the background agents still unfinished when the turn ended. */
 const isTurnDuration = (e) => e?.type === "system" && e.subtype === "turn_duration" && !e.isSidechain;
-const pendingAgents = (durations) => Number(durations.filter(isTurnDuration).pop()?.pendingBackgroundAgentCount) || 0;
+const pendingAgents = (durations) => {
+  const last = durations.filter(isTurnDuration).pop();
+  return (Number(last?.pendingBackgroundAgentCount) || 0) + (Number(last?.pendingWorkflowCount) || 0);
+};
 
 /**
  * What a running session's main conversation is doing, for deciding whether
@@ -1231,15 +1321,28 @@ const pendingAgents = (durations) => Number(durations.filter(isTurnDuration).pop
  *   idle        status idle or shell: nothing running in the main conversation
  *   waiting     a question, approval prompt or dialog is open
  *   turn        a main-conversation turn is running; `notification` when a
- *               background agent's notification opened it rather than a prompt
+ *               background agent's notification or message opened it;
+ *               `inferred` when the debug log did not say so outright
  *   background  busy only because of background work: the main conversation
  *               is free and takes a prompt as it would when idle
- * `agents` is how many background agents were unfinished when the last turn
- * ended (0 when unknown). The debug log decides whether a turn is running;
- * without it, the transcript does: a last turn with no ending is still
- * running, and so is one that started out of view. `starts` are turn-opening
- * entries and `durations` turn-closing ones, in order; `tail` the end of the
- * transcript, only needed without the debug log.
+ * `agents` is how many background agents and workflows were unfinished when
+ * the last turn ended, as the CLI counts them: backgrounded local agents and
+ * workflows only (remote agents and teammates also keep the status busy), and
+ * a turn an Esc cut short records none - so it is for the reply's wording,
+ * 0 meaning "not counted". Every main-conversation turn, slash commands such
+ * as /compact included, is an engine turn, so with the debug log busy and no
+ * turn running is `background`. Only the transcript fallback asks for the
+ * count to be above zero before saying so, and takes anything else for a turn.
+ *
+ * The debug log decides whether a turn is running. Without a turn line there
+ * (a log that never got one, or a CLI that stopped writing it), the
+ * transcript does: a turn opened after the last `turn_duration` is running;
+ * on a CLI too old to tag its turn openings, a last turn with no ending in
+ * `tail`, or one that started out of view, is. Either way a turn an Esc cut
+ * short before any output reads as running, which is why interruptTurn
+ * presses only once on an `inferred` turn. `starts` are turn-opening entries
+ * and `durations` turn-closing ones, in order; `tail` the end of the
+ * transcript, only needed for those older CLIs.
  */
 function mainActivity({ live, engine, starts = [], durations = [], tail = [] }) {
   if (!live) return null;
@@ -1255,14 +1358,22 @@ function mainActivity({ live, engine, starts = [], durations = [], tail = [] }) 
     // couple of seconds of the log line. When in doubt, a prompt opened it.
     notification = running && Boolean(lastStart) && !isHuman(lastStart) &&
       Date.parse(lastStart.timestamp) >= Date.parse(engine.at) - 2000;
+  } else if (typeof lastStart?.turnOrigin === "string") {
+    // A CLI that tags turn openings closes each turn on a `turn_duration`
+    // entry, so one opened after the last of them is still running.
+    const lastEnd = durations.filter(isTurnDuration).pop();
+    running = !lastEnd || Date.parse(lastStart.timestamp) > Date.parse(lastEnd.timestamp);
+    notification = running && !isHuman(lastStart);
   } else {
+    // Older CLIs tag no turn-opening entry: the end of the transcript decides.
     const turns = splitTurns(mainChain(tail));
     const last = turns.findLast((t) => isInput(t[0]));
     running = !last || outcomeOf(last) === null;
     notification = running && Boolean(last) && !isHuman(last[0]);
   }
-  if (running) return { state: "turn", notification, agents };
-  return { state: "background", agents };
+  if (running) return { state: "turn", notification, agents, ...(!engine && { inferred: true }) };
+  if (engine || agents > 0) return { state: "background", agents };
+  return { state: "turn", notification: false, agents, inferred: true };
 }
 
 const agentsText = (n) => (n > 0 ? `${n} background agent${n === 1 ? "" : "s"}` : "background agents or tasks");
@@ -1300,6 +1411,8 @@ const saveMeta = (S, id, meta) => sshExec(remoteWrite(`${S}/${id}.meta`, JSON.st
 const followConversation = (meta, live) =>
   meta && live?.sessionId && live.sessionId !== meta.sessionId ? { ...meta, sessionId: live.sessionId } : null;
 
+const fallbackWarned = new Set();
+
 /** Everything `send_prompt` / `get_reply` need to know about a session, in one round-trip. */
 async function readState(S, id) {
   const { out } = await sshSections((section) =>
@@ -1313,10 +1426,18 @@ async function readState(S, id) {
   );
   const alive = (out.ALIVE || "").includes("yes");
   const live = alive ? parseLive(out.PROC, out.LIVE) : null;
+  const engine = parseEngine(out.ENGINE);
+  // A busy session read without the debug log's turn lines falls back on the
+  // transcript; said once per session, so a CLI that changed them shows up here.
+  if (live?.status === "busy" && !engine && !fallbackWarned.has(id)) {
+    fallbackWarned.add(id);
+    console.warn(`session ${id}: no [engine] turn line in its debug log; judging its main conversation from the transcript`);
+  }
   return {
     alive,
     live,
     activity: activityOf(live, out),
+    engine,
     meta: parseMeta(out.META),
     pending: parsePending(out.PENDING),
     url: live?.url || (out.URL || "").trim() || null,
@@ -1668,10 +1789,9 @@ function archiveLine(closed) {
  * not seen. Transcripts routinely reach hundreds of KB (a single tool result
  * can be 70 KB on one line), so re-reading the tail every three seconds would
  * push megabytes through the SSH channel for one turn. The cursor is a line
- * count, not a byte offset, so it cannot be knocked out of step by a multi-byte
- * character landing on a chunk boundary. `fromLine` lets `send_prompt` start at
- * the end of the transcript as it stood when the prompt was pasted, which makes
- * the first poll free too.
+ * count, taken by `wc -l` on the remote side. `fromLine` starts the read where
+ * the transcript stood when the prompt was pasted: right away for
+ * `send_prompt`, possibly hours later for `get_reply`, hence the caps.
  *
  * The status file is read before the transcript on every poll, and Claude Code
  * writes the last entry of a turn before it flips to idle. So "idle, yet the
@@ -1683,18 +1803,26 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
   let entries = [];
   let cursor = fromLine;
   let endedSeen = null;
+  let lastChance = false;
+  // Whether everything since the paste is in view: then "no prompt yet" means
+  // just that, whatever the timestamps of what is in view.
+  let fromPaste = fromLine !== null;
   for (;;) {
-    const cursorExpr = cursor === null
-      ? `LINES=$(wc -l < "$TR" 2>/dev/null || echo 0); START=$(( LINES > ${INITIAL_TAIL_LINES} ? LINES - ${INITIAL_TAIL_LINES} : 0 ))`
+    const startExpr = cursor === null
+      ? `START=$(( END > ${INITIAL_TAIL_LINES} ? END - ${INITIAL_TAIL_LINES} : 0 ))`
       : `START=${cursor}`;
     const { out } = await sshSections((section) =>
       section("ALIVE") + `tmux has-session -t rc-${id} 2>/dev/null && echo yes; ` +
       liveSections(id, section) +
-      section("ENGINE") + `${ENGINE_GREP} ${S}/${id}.debug 2>/dev/null | tail -n 1; ` +
+      section("ENGINE") + `${ENGINE_GREP} ${engineLogs(S, id)} 2>/dev/null | tail -n 1; ` +
       section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; ` +
       `SID=${sid}; ` + transcriptLookup(S, id) +
-      `${cursorExpr}; ` + section("FROM") + `echo "$START"; ` +
-      section("TR") + `[ -n "$TR" ] && tail -n +$((START+1)) "$TR" 2>/dev/null; true`,
+      `END=0; [ -n "$TR" ] && END=$(wc -l < "$TR" 2>/dev/null || echo 0); ${startExpr}; ` +
+      `STOP=$END; [ $((END - START)) -gt ${MAX_READ_LINES} ] && STOP=$((START + ${MAX_READ_LINES})); ` +
+      section("FROM") + `echo "$START $STOP $END"; ` +
+      section("TR") + `[ -n "$TR" ] && [ "$STOP" -gt "$START" ] && ` +
+      `awk -v a="$START" -v b="$STOP" 'NR > b { exit } NR > a { print NR " " $0 }' "$TR" 2>/dev/null | ` +
+      `grep -av '^[0-9]* {"type":"api-request' | head -c ${MAX_READ_BYTES}; true`,
       { timeoutMs: 30000 }
     );
     const alive = (out.ALIVE || "").includes("yes");
@@ -1706,26 +1834,32 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
       sid = live.sessionId;
       cursor = 0;
       entries = [];
+      fromPaste = false;
       meta = { ...meta, sessionId: sid };
       await saveMeta(S, id, meta);
       continue;
     }
 
-    // Only whole lines advance the cursor; a line still being written is left
-    // for the next poll to pick up in full.
-    const start = parseInt((out.FROM || "").trim(), 10);
-    const chunk = out.TR || "";
-    const whole = chunk.endsWith("\n") ? chunk : chunk.slice(0, chunk.lastIndexOf("\n") + 1);
-    if (Number.isInteger(start)) {
-      cursor = start + (whole ? whole.slice(0, -1).split("\n").length : 0);
-      entries.push(...parseJsonl(whole));
+    const read = readPage(out.FROM, out.TR);
+    if (read) {
+      // Only what a turn is judged on is kept: a long turn read in pages
+      // would otherwise hold every tool result of it.
+      entries.push(...read.entries.filter((e) => isTurnDuration(e) || mainChain([e]).length));
+      cursor = read.cursor;
     }
 
     // Ending first: a session can finish its turn and exit in the same tick.
-    const turn = turnAfter(entries, sinceIso);
+    const turn = turnAfter(entries, sinceIso, { fromPaste });
     const engine = parseEngine(out.ENGINE);
     const activity = mainActivity({ live, engine, starts: entries, durations: entries, tail: entries });
     if (turn.outcome) return { ...turn.outcome, pane, after: afterNotes(turn, activity) };
+    // Nothing else is judged until the read has caught up with the file: the
+    // turn's ending may be on a page not read yet. A backlog too long to read
+    // within a further READ_BUDGET_MS past the deadline is left for next time.
+    if (read?.more) {
+      if (Date.now() < deadline + READ_BUDGET_MS) continue;
+      return { state: "running", pane };
+    }
     if (!alive) return { state: "exited", pane };
     if (live?.status === "waiting") return { state: "waiting", waitingFor: live.waitingFor, pane };
     // Cut short: another turn opened after ours, or the main conversation is
@@ -1747,9 +1881,41 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
     const dialog = live ? null : startupDialog(pane);
     if (dialog) return { state: "dialog", dialog, pane };
     if (!live && PERMISSION_RE.test(pane)) return { state: "awaiting_permission", pane };
-    if (Date.now() >= deadline) return { state: "running", pane };
-    await sleep(3000);
+    // A turn end seen only once is checked once more, even past the deadline
+    // (`wait_seconds: 0` included), so a cut-short turn is not reported as
+    // running for as long as background agents keep the status busy.
+    if (Date.now() >= deadline && !(endedSeen !== null && !lastChance)) return { state: "running", pane };
+    if (Date.now() >= deadline) lastChance = true;
+    // More transcript waiting to be read is read at once.
+    if (!read?.more) await sleep(lastChance ? 1500 : 3000);
   }
+}
+
+/**
+ * One page of transcript, as waitForReply's remote side sends it: "<start>
+ * <stop> <end>" (lines already read, last line sent, lines in the file), then
+ * the lines start+1..stop, each prefixed with its number and without the
+ * `api-request*` ones, cut at MAX_READ_BYTES. The cursor moves to the last
+ * line sent, or, when the byte cap cut the page short, to the last whole line
+ * received - past it if not even one fit. It never moves back: a file that
+ * could not be found, or shrank, is read again on the next poll.
+ */
+function readPage(from, chunk = "") {
+  const [start, stop, end] = (from || "").trim().split(" ").map(Number);
+  if (![start, stop, end].every(Number.isInteger) || end < start) return null;
+  const entries = [];
+  let last = start;
+  for (const line of chunk.split("\n")) {
+    const m = line.match(/^(\d+) (\{.*)$/);
+    if (!m) continue;
+    try {
+      entries.push(JSON.parse(m[2]));
+      last = Math.max(last, Number(m[1]));
+    } catch { /* the line the byte cap cut */ }
+  }
+  const cut = Buffer.byteLength(chunk) >= MAX_READ_BYTES;
+  const cursor = !cut ? stop : last > start ? last : start + 1;
+  return { entries, cursor, more: cursor < end };
 }
 
 /** Last `n` non-empty lines of a rendered pane — the "what is it doing" hint. */
@@ -1779,13 +1945,21 @@ function afterNotes(turn, activity) {
   } else if (activity?.state === "turn" && activity.notification) {
     notes.push("A turn opened by a background agent's notification is running in this session now.");
   }
+  const short = (text) => (text.length > 2000 ? `${text.slice(0, 2000)}…` : text);
   const after = (turn.later || []).filter((t) => !t.human);
   const last = after.filter((t) => t.outcome?.state === "done").pop();
   if (last) {
-    const said = last.outcome.reply.length > 2000 ? `${last.outcome.reply.slice(0, 2000)}…` : last.outcome.reply;
     notes.push(
       `Since this answer, ${after.length === 1 ? "a turn" : `${after.length} turns`} opened by background-agent ` +
-      `notifications ran; the last one ended with:\n${said}`
+      `notifications ran; the last one ended with:\n${short(last.outcome.reply)}`
+    );
+  }
+  const prompts = (turn.later || []).filter((t) => t.human);
+  if (prompts.length) {
+    const answered = prompts.filter((t) => t.outcome?.state === "done").pop();
+    notes.push(
+      `${prompts.length === 1 ? "A later prompt" : `${prompts.length} later prompts`} (from claude.ai/code or the ` +
+      `terminal) ran after this one` + (answered ? `; the latest answer:\n${short(answered.outcome.reply)}` : ".")
     );
   }
   return notes;
@@ -1923,7 +2097,8 @@ Usage guidance:
   one turn at a time. Background agents (sub-agents, teammates, workflows) do
   not count: while only they run, the main conversation takes the prompt
   straight away and they keep running, and a turn one of their notifications
-  opened takes the prompt in and answers it. \`list_sessions\` shows such a
+  opened gets no Esc either: the prompt is answered in that turn or in one of
+  its own right after. \`list_sessions\` shows such a
   session as "working in the background: … main conversation idle and
   accepting prompts". \`get_reply\` returns the answer to the prompt that was
   sent, and notes the background agents still running and what the turns their
@@ -2042,7 +2217,7 @@ function createMcpServer() {
       "Use when the user wants to keep working in a session they (or you) already started — 'ask that session to also update the README', 'tell my remote session to run the tests', 'follow up on X' — instead of spinning up a new one. " +
       "The prompt is typed into the live conversation, so the session keeps all of its context and the exchange stays visible at claude.ai/code. " +
       "If the session is not running (e.g. the dev server restarted) it is resumed first; if its main conversation is still running a turn the user started, that turn is interrupted first (like pressing Esc) - one turn at a time. " +
-      "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened takes the prompt in and answers it. " +
+      "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened gets no Esc, and the prompt is answered there or in a turn of its own right after. " +
       "Long turns do not block: if the answer is not ready within `wait_seconds`, the call returns and `get_reply` collects it afterwards. " +
       "Works on every session `start_session` opens (only a legacy Remote Control server cannot take prompts). Use `list_sessions` to find the id.",
     {
@@ -2082,17 +2257,20 @@ function createMcpServer() {
         // the paste outright. So either is interrupted first, exactly like
         // pressing Esc. Background agents keep running through that, and on
         // their own they do not stand in the way: the main conversation takes
-        // a prompt while they work. Nor does a turn one of their notifications
-        // opened: the prompt is folded into it and that turn answers it, where
-        // an Esc would cut short the main conversation's work on the result.
+        // a prompt while they work. A turn one of their notifications (or
+        // messages) opened takes the prompt in and answers it, so it gets no
+        // Esc, which would cut short the main conversation's work on the result.
         const activity = state.activity;
-        if (activity?.state === "waiting" || (activity?.state === "turn" && !activity.notification)) {
-          const r = await interruptTurn(S, id, state);
+        if (stillRunning(state, { notifications: false })) {
+          const r = await interruptTurn(S, id, state, { notifications: false });
           if (!r.done) {
             return fail(`Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(r.state.pane)}`);
           }
           notes.push(`the ${activity.state === "waiting" ? "open dialog was dismissed" : "turn that was still running was interrupted"} first`);
-          if (r.state.activity?.state === "background") notes.push(`${agentsText(r.state.activity.agents)} kept running`);
+          const after = r.state.activity;
+          if (r.assumed) notes.push("the session still read busy after one Esc, so the prompt was sent anyway; a turn still running takes it in");
+          else if (after?.state === "turn") notes.push("a turn a background agent's notification opened right after took the prompt in, and its answer is the reply");
+          else if (after?.state === "background") notes.push(`${agentsText(after.agents)} kept running`);
         } else if (activity?.state === "turn") {
           notes.push("a turn opened by a background agent's notification was running, so the prompt was handed to it, and its answer is the reply");
         } else if (activity?.state === "background") {
@@ -2130,7 +2308,8 @@ function createMcpServer() {
         // The transcript is also measured here, before the paste, so the poll
         // can start reading exactly where the new turn begins.
         const s = await sshExec(
-          `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z); ` +
+          // Milliseconds where `date` has %N (GNU); whole seconds elsewhere.
+          `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ); case "$SENT" in *N*) SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z) ;; esac; ` +
           `SID=${sid}; ` + transcriptLookup(S, id) +
           `FROM=0; [ -n "$TR" ] && FROM=$(wc -l < "$TR" 2>/dev/null || echo 0); ` +
           `printf '%s %s %s' "$SENT" "$FROM" "$SID" > ${S}/${id}.pending; ` +
@@ -2238,6 +2417,12 @@ function createMcpServer() {
           const r = await interruptTurn(S, id, current);
           if (!r.done) return fail(`Session "${id}" is still busy after pressing Esc.\n\nPane:\n${paneTail(r.state.pane)}`);
           current = r.state;
+          if (r.assumed) {
+            return ok(
+              `Pressed Esc in session "${id}". It still reads busy, and its debug log does not say whether a turn is ` +
+              `running, so no second Esc went out (on an idle prompt it would open the rewind menu).\n\nPane:\n${paneTail(current.pane)}`
+            );
+          }
           done.push(
             a.state === "waiting"
               ? `dismissed what it was waiting for (${state.live.waitingFor || "dialog open"}), with Esc`
@@ -2260,26 +2445,35 @@ function createMcpServer() {
         if (background) {
           const agents = current.activity.agents;
           const r = await stopBackgroundAgents(S, id, current);
+          const sideEffects =
+            "as Claude Code does on that shortcut, it also emptied the queue of pending prompts and turned off " +
+            "Artifact comment auto-replies for the rest of this session (until Claude Code restarts)";
+          const shells = [
+            r.ended.length
+              ? `shells that ended during the stop (an agent's own shells stop with it): ${shellList(r.ended)}`
+              : "no shell ended during the stop",
+            r.survived.length ? `background shells still running: ${shellList(r.survived)}` : "no background shell is running",
+          ];
           if (!r.stopped) {
+            const why = r.gone
+              ? "the session exited, or its status could no longer be read, during the stop"
+              : r.prompted
+                ? "a new prompt started a turn in the main conversation before the stop could be confirmed; that turn was left running"
+                : `the session still reads busy after ${STOP_WAIT_MS / 1000}s`;
             return fail(
-              `Session "${id}": ${done.length ? `${done.join("; ")}, but ` : ""}its background agents did not stop ` +
-              `(ctrl+x ctrl+k, pressed twice).\n\nPane:\n${paneTail(r.state.pane)}`
+              `Session "${id}": ${done.length ? `${done.join("; ")}; then ` : ""}pressed ctrl+x ctrl+k twice to stop ` +
+              `${agentsText(agents)}, but ${why}.\n- ${[...shells, sideEffects].join("\n- ")}\n\nPane:\n${paneTail(r.state.pane)}`
             );
           }
           done.push(
             `stopped ${agentsText(agents)} with Claude Code's own shortcut (ctrl+x ctrl+k, twice)` +
-            (r.escaped
-              ? `; the turn that the stop's notification opened did not end within ${NOTIFY_GRACE_MS / 1000}s, so it got an Esc`
-              : "; the turn that the stop's notification opened ended on its own")
+            (!r.notificationTurns
+              ? ""
+              : r.escaped
+                ? `; a turn that the stop's notification opened did not end within ${NOTIFY_GRACE_MS / 1000}s, so it got an Esc`
+                : "; the turn that the stop's notification opened ended on its own")
           );
-          done.push(
-            r.died.length ? `shells that stopped with the agents that launched them: ${shellList(r.died)}` : "no shell stopped with them"
-          );
-          done.push(r.survived.length ? `background shells still running: ${shellList(r.survived)}` : "no background shell is running");
-          done.push(
-            "as Claude Code does on that shortcut, it also emptied the queue of pending prompts and turned off " +
-            "Artifact comment auto-replies for the rest of this session (until Claude Code restarts)"
-          );
+          done.push(...shells, sideEffects);
         }
         return ok(`Interrupted session "${id}":\n- ${done.join("\n- ")}\n\nIt is idle now, with its context intact.`);
       } catch (err) {
@@ -2699,5 +2893,7 @@ export {
   startupDialog, TRUST_YES_SELECTED_RE, dialogMessage, untrustedMessage, trustedBy,
   archiveOutcome, serverArchiveOutcome, bridgeConnected, archiveLine, formatOutcome,
   expiryAction, flagReason, ago, liveStatusText,
-  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftKeys,
+  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
+  stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
+  waitForReply, setExecForTests,
 };

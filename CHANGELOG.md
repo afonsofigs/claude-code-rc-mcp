@@ -6,10 +6,10 @@
 
 - A session with background agents running (sub-agents, teammates, workflows) takes prompts whenever its main conversation is not in a turn, as at claude.ai/code. Claude Code's status file says `busy` while any agent runs, so `send_prompt` used to press Esc again and again, leave the agents running, and fail with "still busy after pressing Esc". The main conversation is now judged by its own turns: the `[engine] turn <n> start/end` lines of the debug log every session writes, with the transcript as the fallback.
   - Only background agents running: the prompt goes straight in, with no Esc, and they keep running.
-  - A turn an agent's notification opened is running: the prompt goes in without an Esc too, and that turn, which takes it in, answers it. The same holds when the notification opens its turn just as the prompt is pasted.
+  - A turn an agent's notification (or a message from another agent) opened is running: the prompt goes in without an Esc too, and is answered by that turn or by one of its own right after. The same holds when the notification opens its turn just as the prompt is pasted, or just as an Esc ends the user's turn.
   - The main conversation's own turn is running: it is interrupted first, as before; the agents survive the Esc.
-- `get_reply` returns the answer to the prompt that was sent, even when notification turns ran after it, and adds notes: how many background agents are still running, and what the last notification turn said. It reads from where the prompt's turn started, however much the session did after it.
-- `interrupt_session` stops background agents too, like the stop button at claude.ai/code, with Claude Code's own shortcut (ctrl+x ctrl+k, twice), and confirms they stopped. The shells they started stop with them; the main conversation's background shells (a dev server, say) keep running, and the reply says which shells stopped and which still run. As Claude Code does on that shortcut, it also empties the queue of pending prompts and turns off Artifact comment auto-replies for the rest of the session. The notification turn the stop opens gets 15 seconds to end on its own before an Esc, and the reply says which it was.
+- `get_reply` returns the answer to the prompt that was sent, even when notification turns ran after it, and adds notes: how many background agents are still running, what the last notification turn said, and what the latest later prompt got. It reads from where the prompt's turn started, in pages of at most 3,000 lines and 8 MB of transcript.
+- `interrupt_session` stops background agents too, like the stop button at claude.ai/code, with Claude Code's own shortcut (ctrl+x ctrl+k, twice), and confirms they stopped. The shells they started stop with them; the main conversation's background shells (a dev server, say) keep running, and the reply lists the shells that ended during the stop and those still running. As Claude Code does on that shortcut, it also empties the queue of pending prompts and turns off Artifact comment auto-replies for the rest of the session. Each notification turn the stop opens gets 15 seconds to end on its own before an Esc, and the reply says which it was; a turn someone's prompt opens meanwhile is left running, and the stop reported as unconfirmed.
 - `list_sessions` shows a session busy only with background agents as `working in the background: 2 background agents running, main conversation idle and accepting prompts` - still starting with `working`.
 
 ### Added
@@ -19,7 +19,9 @@
 ### Fixed
 
 - An Esc that caught a turn before its first output handed that prompt back to the input box, and the next `send_prompt` pasted its own prompt after it, so the session got the two run together. The handed-back prompt is now erased first.
-- A turn cut short while background agents kept the status `busy` was reported as still working for as long as they ran; it is reported as cut short.
+- A turn cut short while background agents kept the status `busy` was reported as still working for as long as they ran; it is reported as cut short, also by `get_reply` with `wait_seconds: 0`.
+- A turn another agent's message opened (`SendMessage`) was read as part of the turn before it, so its answer could be returned as the reply to a prompt.
+- SSH output was decoded chunk by chunk, so a character split across two chunks came out mangled and the transcript line holding it was dropped.
 
 ## 1.4.1 - 2026-10-10
 

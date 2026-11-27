@@ -329,16 +329,19 @@ const scenarios = {
     if (!s.id) return;
     const tr = () => transcriptOf(s.id);
     const lines = () => Number(sh(`wc -l < "${tr()}"`)) || 0;
-    // The agent waits on a shell of its own, which outlives the whole scenario unless stopped.
-    const agentShell = () => sh(`pgrep -f -x 'sleep 300'`);
-    const ownShell = () => sh(`pgrep -f -x 'sleep 600'`);
+    // The agent waits on a shell of its own, which outlives the whole scenario unless
+    // stopped. Durations no other process on the machine is likely to sleep for.
+    const agentShell = () => sh(`pgrep -f -x 'sleep 917'`);
+    const ownShell = () => sh(`pgrep -f -x 'sleep 1213'`);
     const listed = async () => (await call("list_sessions")).text.split("\n").find((l) => l.includes(s.id)) || "";
 
+    // Closed whatever happens, so a failure leaves no agent or shell behind for the next scenario.
+    try {
     let r = await call("send_prompt", {
       id: s.id, wait_seconds: 120,
-      prompt: "Do two things in one message: (a) the Bash tool with command `sleep 600` and run_in_background true; " +
+      prompt: "Do two things in one message: (a) the Bash tool with command `sleep 1213` and run_in_background true; " +
         "(b) the Agent tool with run_in_background true, subagent_type general-purpose, description \"sleeper\", prompt " +
-        "\"Run the Bash command `sleep 300` and then answer with the single word DONE.\" Then reply with exactly: LAUNCHED",
+        "\"Run the Bash command `sleep 917` and then answer with the single word DONE.\" Then reply with exactly: LAUNCHED",
     });
     check(/LAUNCHED/.test(r.text), "a background agent and a background shell are launched");
     await sleep(3000);
@@ -406,7 +409,8 @@ const scenarios = {
     // 6. interrupt_session, by default: the agent and its shell stop, the main conversation's shell stays.
     r = await call("interrupt_session", { id: s.id });
     check(!r.isError && /stopped 1 background agent/.test(r.text), "interrupt_session stops the background agent");
-    check(/stopped with the agents that launched them: `sleep 300`/.test(r.text) && /background shells still running: `sleep 600`/.test(r.text),
+    check(/shells that ended during the stop \(an agent's own shells stop with it\): `sleep 917`/.test(r.text) &&
+      /background shells still running: `sleep 1213`/.test(r.text),
       "and says which shells stopped with it and which still run");
     check(/Artifact comment auto-replies/.test(r.text), "and names the shortcut's side effects");
     check(!agentShell() && Boolean(ownShell()), "the agent's shell is gone, the main conversation's shell still runs");
@@ -422,6 +426,10 @@ const scenarios = {
     checkGone(s.id, pid);
     check(!ownShell() && !agentShell(), "no shell of it is left running");
     check(!recordExists(s.id) && filesLeft(s.id) === "", "the record is removed, with every file of it");
+    } finally {
+      if (recordExists(s.id)) await call("stop_session", { id: s.id });
+      sh(`pkill -f -x 'sleep 917'; pkill -f -x 'sleep 1213'`);
+    }
   },
 
   // A Remote Control server recorded by an older version, which this one still has to close.

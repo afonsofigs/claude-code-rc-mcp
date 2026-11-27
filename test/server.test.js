@@ -5,8 +5,14 @@ import {
   parseLive, parseJsonl, turnAfter, startupDialog, TRUST_YES_SELECTED_RE, trustedBy,
   archiveOutcome, serverArchiveOutcome, bridgeConnected, archiveLine, formatOutcome,
   expiryAction, flagReason, ago, liveStatusText,
-  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftKeys,
+  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
+  stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
+  waitForReply, setExecForTests,
 } from "../server.js";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const fixture = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), "utf-8");
 const textOf = (result) => result.content.map((c) => c.text).join("\n");
@@ -298,6 +304,11 @@ test("the debug log's last turn line says whether a turn is running", () => {
   assert.deepEqual(parseEngine(ENGINE_LOG), { turn: 10, running: false, at: "2026-11-27T17:47:09.586Z" });
   assert.equal(parseEngine(engineUntil("2026-11-27T17:45:52.000Z")).running, true);
   assert.equal(parseEngine(""), null);
+  // An end line as the CLI writes it, with its usage summary.
+  assert.deepEqual(
+    parseEngine("2026-11-27T17:45:24.553Z [DEBUG] [engine] turn 1 end (turns=2 usage in=2486 out=5180 cost=$0.0571 api=50091ms stop=end_turn resultLen=8)"),
+    { turn: 1, running: false, at: "2026-11-27T17:45:24.553Z" }
+  );
   // Only whole lines in the log's own format count, not one quoted elsewhere.
   assert.equal(parseEngine("2026-11-27T17:00:00.000Z [DEBUG] Hook output: [engine] turn 9 start"), null);
 });
@@ -323,14 +334,24 @@ test("idle, shell and waiting come from the status file whatever the log says", 
 });
 
 // The transcript is what decides when the debug log has no turn line.
-test("fallback: a last turn that ended means only background work is running", () => {
+test("fallback: a last turn that ended, with agents unfinished, means only background work is running", () => {
   assert.deepEqual(fallbackAt("2026-11-27T17:45:25.000Z"), { state: "background", agents: 1 });
-  assert.equal(fallbackAt("2026-11-27T17:47:10.000Z").state, "background");
 });
 
 test("fallback: a last turn with no ending is running, and who opened it is known", () => {
-  assert.deepEqual(fallbackAt("2026-11-27T17:45:52.000Z"), { state: "turn", notification: false, agents: 1 });
-  assert.deepEqual(fallbackAt("2026-11-27T17:46:09.500Z"), { state: "turn", notification: true, agents: 1 });
+  assert.deepEqual(fallbackAt("2026-11-27T17:45:52.000Z"), { state: "turn", notification: false, agents: 1, inferred: true });
+  assert.deepEqual(fallbackAt("2026-11-27T17:46:09.500Z"), { state: "turn", notification: true, agents: 1, inferred: true });
+});
+
+test("busy with no turn running: background work by the debug log, whatever the count; the fallback wants the count", () => {
+  // The last turn of the recording ended with no agent counted: remote agents,
+  // teammates and agents a cut-short turn launched are never counted.
+  assert.deepEqual(activityAt("2026-11-27T17:47:10.000Z"), { state: "background", agents: 0 });
+  assert.deepEqual(fallbackAt("2026-11-27T17:47:10.000Z"), { state: "turn", notification: false, agents: 0, inferred: true });
+  // Workflows count as background work too.
+  const wf = { type: "system", subtype: "turn_duration", timestamp: "2026-11-27T17:47:09.600Z", pendingWorkflowCount: 1 };
+  const engine = parseEngine(ENGINE_LOG);
+  assert.deepEqual(mainActivity({ live: busy, engine, starts: TRANSCRIPT, durations: [...TRANSCRIPT, wf] }), { state: "background", agents: 1 });
 });
 
 test("fallback: a turn whose start is out of view, or no transcript at all, counts as running", () => {
@@ -429,6 +450,23 @@ test("background shells are read from the claude process's own bash children", (
   assert.deepEqual(parseShells("100", ""), []);
 });
 
+test("background shells as Claude Code 2.1.332 actually runs them", () => {
+  // A real `ps -ww -o pid=,ppid=,args=` line, home and snapshot name shortened.
+  const real = (pid, cmd, tail = " < /dev/null && pwd -P >| /tmp/claude-2a74-cwd") =>
+    `${pid} 100 /bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1795800253959-xu5z0h.sh 2>/dev/null || true && ` +
+    "\\builtin shopt -u extglob 2>/dev/null || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && " +
+    "{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && " +
+    `eval '${cmd}'${tail}`;
+  const ps = [
+    real(200, "npm run dev -- --host '\"'\"'0.0.0.0'\"'\"'"),
+    real(300, "sleep 613", " && pwd -P >| /tmp/claude-9c1d-cwd"),
+  ].join("\n");
+  assert.deepEqual(parseShells("100", ps), [
+    { pid: 200, command: "npm run dev -- --host '0.0.0.0'" },
+    { pid: 300, command: "sleep 613" },
+  ]);
+});
+
 test("an Esc before any reply hands the prompt back; one after a reply does not", () => {
   const prompt = entry("user", "Write an essay.\nNo tools.", { timestamp: "2026-10-10T10:00:01.000Z" });
   assert.equal(restoredDraft([prompt]), "Write an essay.\nNo tools.");
@@ -442,11 +480,146 @@ test("an Esc before any reply hands the prompt back; one after a reply does not"
 });
 
 test("the keys that erase a draft err on the side of too many", () => {
-  const keys = (text) => clearDraftKeys(text).split(" ").length / 2;
-  assert.equal(keys("short"), 6);
-  assert.equal(keys("a\nb\nc"), 8);
-  assert.ok(keys("x".repeat(4000)) >= 100);
-  assert.equal(keys("x".repeat(10 ** 6)), 3000);
+  assert.equal(clearDraftPairs("short"), 6);
+  assert.equal(clearDraftPairs("a\nb\nc"), 8);
+  assert.ok(clearDraftPairs("x".repeat(4000)) >= 100);
+  assert.equal(clearDraftPairs("x".repeat(10 ** 6)), 5000);
+});
+
+test("a prompt handed back from a turn it shared with a notification is still found", () => {
+  const notice = entry("user", "<task-notification>\n<task-id>a1</task-id>\n</task-notification>", {
+    timestamp: "2026-10-10T10:00:01.000Z", top: { origin: { kind: "task-notification" }, turnOrigin: "task_notification" },
+  });
+  const prompt = entry("user", "Write an essay.", { timestamp: "2026-10-10T10:00:01.200Z", top: { origin: { kind: "human" }, turnOrigin: "human" } });
+  assert.equal(restoredDraft([notice, prompt]), "Write an essay.");
+  assert.equal(restoredDraft([notice]), null);
+});
+
+// --- Review fixes ---
+
+test("read from the paste, a notification turn that ended before the prompt went in is not the answer", () => {
+  // The prompt was pasted while the agent's notification turn ran; that turn ends
+  // with no tool call, and the prompt only comes out of the queue after it.
+  const sincePaste = TRANSCRIPT.filter((e) => e.timestamp > "2026-11-27T17:46:09.200Z" && e.timestamp <= "2026-11-27T17:46:10.600Z");
+  assert.equal(turnAfter(sincePaste, "2026-11-27T17:46:09.200Z", { fromPaste: true }).outcome, null);
+  // A tail window that only holds newer entries still means the turn started.
+  assert.equal(turnAfter(sincePaste, "2026-11-27T17:46:09.200Z").outcome.state, "done");
+});
+
+const peerTurn = () => {
+  const prompt = entry("user", "Reply with OURS.", { timestamp: "2026-10-10T10:00:01.000Z", top: { origin: { kind: "human" }, turnOrigin: "human" } });
+  const ours = entry("assistant", [{ type: "text", text: "OURS" }], { timestamp: "2026-10-10T10:00:02.000Z", message: { stop_reason: "end_turn" } });
+  const peer = entry("user", "Another Claude session sent a message:\n<agent-message from=\"a1\">done</agent-message>", {
+    timestamp: "2026-10-10T10:00:05.000Z", top: { isMeta: true, origin: { kind: "peer" }, turnOrigin: "peer" },
+  });
+  const theirs = entry("assistant", [{ type: "text", text: "THEIRS" }], { timestamp: "2026-10-10T10:00:06.000Z", message: { stop_reason: "end_turn" } });
+  return [prompt, ours, peer, theirs];
+};
+
+test("a turn another agent's message opened is a turn of its own, never the answer", () => {
+  const turn = turnAfter(peerTurn(), "2026-10-10T10:00:00.000Z");
+  assert.deepEqual(turn.outcome, { state: "done", reply: "OURS" });
+  assert.equal(turn.later[0].human, false);
+  assert.equal(turn.later[0].outcome.reply, "THEIRS");
+  const [prompt, ours, peer] = peerTurn();
+  const running = mainActivity({
+    live: busy, engine: { turn: 2, running: true, at: "2026-10-10T10:00:05.003Z" }, starts: [prompt, ours, peer],
+  });
+  assert.deepEqual(running, { state: "turn", notification: true, agents: 0 });
+});
+
+test("before a send, Esc goes to a turn the user started or a dialog, never to a notification turn", () => {
+  const st = (activity) => ({ activity });
+  assert.equal(stillRunning(st({ state: "turn", notification: false }), { notifications: false }), true);
+  assert.equal(stillRunning(st({ state: "turn", notification: true }), { notifications: false }), false);
+  assert.equal(stillRunning(st({ state: "waiting" }), { notifications: false }), true);
+  assert.equal(stillRunning(st({ state: "turn", notification: true })), true);
+  assert.equal(stillRunning(st({ state: "background" })), false);
+});
+
+test("later prompts from other clients are mentioned after the answer", () => {
+  const prompt = (text, ts) => entry("user", text, { timestamp: ts, top: { origin: { kind: "human" } } });
+  const answer = (text, ts) => entry("assistant", [{ type: "text", text }], { timestamp: ts, message: { stop_reason: "end_turn" } });
+  const turn = turnAfter([
+    prompt("ours", "2026-10-10T10:00:01.000Z"), answer("A1", "2026-10-10T10:00:02.000Z"),
+    prompt("theirs", "2026-10-10T10:00:05.000Z"), answer("A2", "2026-10-10T10:00:06.000Z"),
+  ], "2026-10-10T10:00:00.000Z");
+  assert.equal(turn.outcome.reply, "A1");
+  assert.match(afterNotes(turn, { state: "idle", agents: 0 })[0], /^A later prompt .* ran after this one; the latest answer:\nA2$/);
+});
+
+test("a page of transcript moves the cursor forward only, and past a line too big for a page", () => {
+  const line = (n, e) => `${n} ${JSON.stringify(e)}`;
+  const page = readPage("10 13 20", [line(11, { a: 1 }), line(12, { b: 2 }), line(13, { c: 3 })].join("\n") + "\n");
+  assert.equal(page.entries.length, 3);
+  assert.equal(page.cursor, 13);
+  assert.equal(page.more, true);
+  assert.equal(readPage("10 20 20", "").cursor, 20);
+  // The transcript was not found this time, or shrank: nothing moves.
+  assert.equal(readPage("10 10 0", ""), null);
+  // Cut by the byte cap: the cursor stops at the last whole line.
+  const big = "x".repeat(8 * 1024 * 1024);
+  const cut = readPage("10 13 20", `${line(11, { a: 1 })}\n12 {"b":"${big}`);
+  assert.equal(cut.cursor, 11);
+  assert.equal(readPage("10 13 20", `11 {"b":"${big}`).cursor, 11);
+});
+
+test("an unknown turn tag from a newer CLI is taken for a prompt", () => {
+  const e = entry("user", "hi", { top: { turnOrigin: "remote", origin: { kind: "remote" } } });
+  assert.equal(turnAfter([e, entry("assistant", [{ type: "text", text: "OK" }], { timestamp: "2026-10-10T10:00:02.000Z", message: { stop_reason: "end_turn" } })], "2026-10-10T10:00:00.000Z").outcome.reply, "OK");
+  const meta = entry("user", "skill body", { top: { isMeta: true, turnOrigin: "remote" } });
+  assert.equal(turnAfter([meta], null).startedAt, null);
+});
+
+// The transcript fallback, on a CLI too old to tag its turn openings.
+const untagged = (entries) => entries.map((e) => {
+  const copy = { ...e };
+  delete copy.turnOrigin;
+  delete copy.origin;
+  return copy;
+});
+
+test("fallback without turn tags: the end of the transcript decides", () => {
+  const old = (iso) => untagged(until(iso));
+  const at = (iso) => mainActivity({ live: busy, engine: null, starts: [], durations: old(iso), tail: old(iso) });
+  assert.equal(at("2026-11-27T17:45:25.000Z").state, "background");
+  assert.deepEqual(at("2026-11-27T17:45:52.000Z"), { state: "turn", notification: false, agents: 1, inferred: true });
+  // A notification is still known by its tag in the text.
+  assert.equal(at("2026-11-27T17:46:09.500Z").notification, true);
+});
+
+// The shell side: the very fragment list_sessions and readState send, run here
+// against a copy of the fixtures laid out as on the dev server.
+test("the remote fragment finds the debug log's turn line and the transcript's turn entries", () => {
+  const root = mkdtempSync(join(tmpdir(), "rc-mcp-test-"));
+  try {
+    const sid = "2f8bd080-2260-4185-95b2-c821808e7915";
+    const S = join(root, "state");
+    mkdirSync(S);
+    mkdirSync(join(root, "claude", "projects", "-p"), { recursive: true });
+    copyFileSync(new URL("fixtures/background-agents.jsonl", import.meta.url), join(root, "claude", "projects", "-p", `${sid}.jsonl`));
+    writeFileSync(join(S, "s-1.meta"), JSON.stringify({ mode: "session", sessionId: sid }));
+    // The debug log as rotated by the CLI: the newest turn line is in the live file.
+    const debug = ENGINE_LOG.trim().split("\n");
+    writeFileSync(join(S, "s-1.debug.1"), debug.slice(0, -1).join("\n") + "\n");
+    writeFileSync(join(S, "s-1.debug"), "2026-11-27T17:47:09.600Z [DEBUG] something else\n" + debug.at(-1) + "\n");
+    const { nonce, section } = sectionMarker();
+    const script = `P=; ${activitySections(S, "s-1", section)}`;
+    const out = splitSections(execFileSync("bash", ["-c", script], { encoding: "utf-8", env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, "claude") } }), nonce);
+    assert.deepEqual(parseEngine(out.ENGINE), { turn: 10, running: false, at: "2026-11-27T17:47:09.586Z" });
+    assert.equal(parseJsonl(out.STARTS).length, 5);
+    assert.equal(parseJsonl(out.DURATIONS).length, 5);
+    assert.equal(out.TAIL.trim(), "");
+    assert.deepEqual(activityOf(busy, out), { state: "background", agents: 0 });
+    // With no turn line in either log, the end of the transcript comes along.
+    rmSync(join(S, "s-1.debug"));
+    rmSync(join(S, "s-1.debug.1"));
+    const bare = splitSections(execFileSync("bash", ["-c", script], { encoding: "utf-8", env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, "claude") } }), nonce);
+    assert.ok(parseJsonl(bare.TAIL).length > 0);
+    assert.equal(activityOf(busy, bare).inferred, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the pending mark: time, transcript line and conversation, or the time alone from older records", () => {
@@ -455,4 +628,48 @@ test("the pending mark: time, transcript line and conversation, or the time alon
   });
   assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z\n"), { at: "2026-11-27T17:45:25.000Z", fromLine: null, sid: null });
   assert.equal(parsePending(""), null);
+});
+
+// waitForReply as a whole, its remote side run by a local bash: a dev server
+// laid out in a temp dir, with a tmux that only answers what is asked of it.
+async function withFakeServer(transcriptLines, status, run) {
+  const root = mkdtempSync(join(tmpdir(), "rc-mcp-wait-"));
+  const sid = "2f8bd080-2260-4185-95b2-c821808e7915";
+  const S = join(root, "state");
+  const bin = join(root, "bin");
+  for (const d of [S, bin, join(root, "claude", "sessions"), join(root, "claude", "projects", "-p")]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(bin, "tmux"), '#!/bin/sh\ncase "$1" in\n  display) echo "100 1" ;;\nesac\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(root, "claude", "sessions", "100.json"), JSON.stringify({ sessionId: sid, startedAt: Date.now(), ...status }));
+  writeFileSync(join(root, "claude", "projects", "-p", `${sid}.jsonl`), transcriptLines.join("\n") + "\n");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, "claude") };
+  setExecForTests(async (command) => {
+    try {
+      return { code: 0, stdout: execFileSync("bash", ["-c", command], { encoding: "utf-8", env, maxBuffer: 64 * 1024 * 1024 }), stderr: "" };
+    } catch (err) {
+      return { code: err.status ?? 1, stdout: String(err.stdout || ""), stderr: String(err.stderr || "") };
+    }
+  });
+  try {
+    return await run({ S, sid });
+  } finally {
+    setExecForTests(null);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("get_reply reads a long turn to its end before judging it, from the paste line", async () => {
+  const at = (s) => `2026-11-27T18:00:${String(s).padStart(2, "0")}.000Z`;
+  const lines = [
+    JSON.stringify({ type: "user", timestamp: at(1), turnOrigin: "human", origin: { kind: "human" }, message: { role: "user", content: "Do the long job." } }),
+    // A turn longer than one page, as a two-hour job writes it.
+    ...Array.from({ length: 3500 }, (_, i) =>
+      JSON.stringify({ type: "assistant", timestamp: at(2), message: { role: "assistant", content: [{ type: "tool_use", id: `t${i}` }], stop_reason: "tool_use" } })),
+    JSON.stringify({ type: "assistant", timestamp: at(3), message: { role: "assistant", content: [{ type: "text", text: "FINAL" }], stop_reason: "end_turn" } }),
+  ];
+  // Idle since after the turn started: judged on the first page alone, that read as cut short.
+  const status = { status: "idle", statusUpdatedAt: Date.parse(at(4)) };
+  const result = await withFakeServer(lines, status, ({ S, sid }) =>
+    waitForReply(S, "s-1", { mode: "session", sessionId: sid }, at(0), { timeoutMs: 0, fromLine: 0, sid }));
+  assert.equal(result.state, "done");
+  assert.equal(result.reply, "FINAL");
 });
