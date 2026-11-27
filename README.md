@@ -90,7 +90,13 @@ The prompt is typed into the live conversation, so the session keeps its full co
 Two things happen first when needed:
 
 - **The session is not running** (it shows as *not running* in `list_sessions`): it is resumed, with its conversation, before the prompt goes in.
-- **The session is busy** with a previous turn, or has a question, approval prompt or dialog open: that is interrupted with Esc first. One turn at a time. A prompt pasted into a running turn is folded into it as a queued attachment, so it would never get an answer of its own, and a dialog would swallow the paste.
+- **The main conversation is running a turn** someone started with a prompt, or has a question, approval prompt or dialog open: that is interrupted with Esc first. One turn at a time: the new prompt supersedes the old one, and a dialog would swallow the paste. An Esc that catches a turn before its first output hands that prompt back to the input box; it is erased before the new prompt goes in.
+
+Background agents (sub-agents, teammates, workflows) do not stand in the way, as at claude.ai/code. Claude Code's status file says `busy` while any of them runs, even when the main conversation is idle, so the main conversation is judged by its own turns instead (see [below](#how-the-answer-is-read-back)):
+
+- **Only background agents are running**: the prompt goes straight in, with no Esc, and opens a turn; the agents keep running.
+- **A turn that an agent's notification opened is running**: the prompt goes in without an Esc as well. Claude Code folds it into that turn (a prompt that arrives while a turn runs is queued for it), and that turn's answer is the reply. The same holds when the notification opens its turn just as the prompt is pasted.
+- **The main conversation's own turn is interrupted**: the agents survive the Esc.
 
 Every session `start_session` opens accepts it. Against a legacy Remote Control *server* session, from an older version, it returns an explanatory error: that process spawns its sessions as separate children and has no conversation of its own.
 
@@ -103,7 +109,9 @@ Every session `start_session` opens accepts it. Against a legacy Remote Control 
 
 Collects the final answer of the session's current turn: the reply to the last `send_prompt`, or - if no prompt was ever sent through the MCP - the reply to the `prompt` the session was started with. That second case is the useful one for *"start a session on X and run the tests"*: come back later and read the result. A session that is not running is resumed first.
 
-Besides an answer, it can report that the turn ran a slash command (with the command's output, e.g. `/compact`), was interrupted, ended with an API error, was cut short (the session stopped mid-turn, e.g. a server restart), or is waiting on a question, approval prompt or dialog.
+Besides an answer, it can report that the turn ran a slash command (with the command's output, e.g. `/compact`), was interrupted, ended with an API error, was cut short (an Esc before any output, a newer prompt, or the session stopped mid-turn, e.g. a server restart), or is waiting on a question, approval prompt or dialog.
+
+The answer is the one to the prompt that was sent, even when background agents' notifications opened turns after it. Those come as notes after the answer: how many background agents are still running, and, if notification turns ran since, what the last one said.
 
 #### How the answer is read back
 
@@ -114,15 +122,20 @@ The transcript is found by name: `start_session` picks the conversation id itsel
 Two things follow from this that are worth knowing:
 
 - **Questions and approval prompts block the turn.** A session running without `bypass_permissions` stops mid-turn on the tool-approval box, and one that uses `AskUserQuestion` stops on the question, so neither reaches a final answer. `send_prompt` and `get_reply` detect it and say so, with the session URL, instead of waiting out the timeout. Answer it at claude.ai/code, or dismiss it with `interrupt_session`. Sessions you intend to drive this way are best started with `bypass_permissions`, and told through `APPEND_SYSTEM_PROMPT` to ask their questions in plain text.
-- **The reply is anchored to the prompt, not to the clock.** An older turn's answer, which may also land after the prompt was sent, is not mistaken for it.
+- **The reply is anchored to the prompt, not to the clock.** An older turn's answer, which may also land after the prompt was sent, is not mistaken for it. Neither is a turn a background agent's notification opened: Claude Code tags each turn-opening entry with who opened it (`origin.kind`: `human` or `task-notification`), and a prompt folded into a running turn is logged as a `queued_command` attachment, which anchors the reply just the same.
+
+Whether the main conversation is running a turn comes from Claude Code's debug log, which every session writes (`--debug-file`): it logs each main-conversation turn as `[engine] turn <n> start` and `turn <n> end`, including the ones notifications open and the ones an Esc cuts short. When the log has no such line, the transcript decides: a last turn without an ending is still running.
 
 ### `interrupt_session`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | Yes | Full session id |
+| `keep_background_agents` | boolean | No | Stop only the main conversation's turn (or dialog), and leave background agents running. Default `false` |
 
-Stops what the session is doing right now, like pressing Esc or the stop button: a running turn, or an open question, approval prompt or dialog. The session stays open with its context, ready for the next `send_prompt`.
+Stops what the session is doing right now, like the stop button at claude.ai/code: a running turn, or an open question, approval prompt or dialog (with Esc), and its background agents. The session stays open with its context, ready for the next `send_prompt`. With nothing running it does nothing.
+
+Background agents are stopped with Claude Code's own shortcut, ctrl+x ctrl+k pressed twice. That stops the agents (local and remote agents, teammates, workflows) and the shells they started, and leaves the main conversation's background shells running - a dev server, say. The reply lists which shells stopped with the agents and which are still running. Claude Code reports the stop as a notification, which opens a short turn: it gets 15 seconds to end on its own before an Esc, and the reply says which it was. As Claude Code does on that shortcut, stopping the agents also empties the session's queue of pending prompts and turns off Artifact comment auto-replies for the rest of the session (until Claude Code restarts).
 
 ### `resume_session`
 
@@ -137,7 +150,7 @@ This works because the per-session state lives in `~/.claude-rc-mcp/` on the dev
 
 ### `list_sessions`
 
-Lists the sessions with their URLs and mode, so you can tell which ones accept `send_prompt`: the running ones, and whether each is working, idle, waiting for input or stuck on a startup dialog (an idle or waiting one says since when, as `(last active 7h ago)`), and the conversational ones that are no longer running (disconnected, or after a restart), with how long ago they were last active. Those stay listed, and resumable, for `SESSION_RETENTION_DAYS` (default 14) after their last activity. Then the session is closed for good, exactly like `stop_session` - archived at claude.ai/code first, then removed from the list - in the background, and the next `list_sessions` reports it. One archived when it was disconnected is simply removed. One that cannot be archived from here (the archive failed, its transcript is gone, a legacy server) stays listed as **NOT archived**, with the reason and its URL, until `stop_session` removes it.
+Lists the sessions with their URLs and mode, so you can tell which ones accept `send_prompt`: the running ones, and whether each is working, idle, waiting for input or stuck on a startup dialog (an idle or waiting one says since when, as `(last active 7h ago)`; one busy only with background agents says `working in the background: 2 background agents running, main conversation idle and accepting prompts`, still starting with `working`), and the conversational ones that are no longer running (disconnected, or after a restart), with how long ago they were last active. Those stay listed, and resumable, for `SESSION_RETENTION_DAYS` (default 14) after their last activity. Then the session is closed for good, exactly like `stop_session` - archived at claude.ai/code first, then removed from the list - in the background, and the next `list_sessions` reports it. One archived when it was disconnected is simply removed. One that cannot be archived from here (the archive failed, its transcript is gone, a legacy server) stays listed as **NOT archived**, with the reason and its URL, until `stop_session` removes it.
 
 ### `stop_session` and `disconnect_session`
 

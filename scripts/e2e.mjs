@@ -162,12 +162,10 @@ const scenarios = {
   },
 
   // Killed outright, like a container restart does: closing it resumes it and ends it again.
+  // One session at a time: the dev server is short on memory.
   async dead() {
     const a = await startInteractive("e2e-dead-stop");
-    const b = await startInteractive("e2e-dead-disc");
-    for (const s of [a, b]) {
-      if (s.pid) sh(`kill -9 ${s.pid}`);
-    }
+    if (a.pid) sh(`kill -9 ${a.pid}`);
     await sleep(1500);
     check(!tmuxAlive(a.id) && statusFiles(a.id) !== "", "a SIGKILL leaves no tmux session but an orphan status file");
 
@@ -176,6 +174,9 @@ const scenarios = {
     checkGone(a.id, a.pid);
     check(!recordExists(a.id) && filesLeft(a.id) === "", "its record is removed, with every file of it");
 
+    const b = await startInteractive("e2e-dead-disc");
+    if (b.pid) sh(`kill -9 ${b.pid}`);
+    await sleep(1500);
     r = await call("disconnect_session", { id: b.id });
     check(!r.isError && /archive=200/.test(r.text), "disconnect_session archives a dead session too");
     checkGone(b.id, b.pid);
@@ -318,6 +319,109 @@ const scenarios = {
     const r = await call("stop_session", { id });
     check(!r.isError && /archive=200/.test(r.text), "and stop_session archives it");
     checkGone(id, pid);
+  },
+
+  // Background agents: the main conversation takes prompts while they run, an Esc
+  // spares them, a prompt that lands in a notification turn is answered there, and
+  // interrupt_session stops them (and their shells) but not the main conversation's shells.
+  async background() {
+    const s = await startInteractive("e2e-bg");
+    if (!s.id) return;
+    const tr = () => transcriptOf(s.id);
+    const lines = () => Number(sh(`wc -l < "${tr()}"`)) || 0;
+    // The agent waits on a shell of its own, which outlives the whole scenario unless stopped.
+    const agentShell = () => sh(`pgrep -f -x 'sleep 300'`);
+    const ownShell = () => sh(`pgrep -f -x 'sleep 600'`);
+    const listed = async () => (await call("list_sessions")).text.split("\n").find((l) => l.includes(s.id)) || "";
+
+    let r = await call("send_prompt", {
+      id: s.id, wait_seconds: 120,
+      prompt: "Do two things in one message: (a) the Bash tool with command `sleep 600` and run_in_background true; " +
+        "(b) the Agent tool with run_in_background true, subagent_type general-purpose, description \"sleeper\", prompt " +
+        "\"Run the Bash command `sleep 300` and then answer with the single word DONE.\" Then reply with exactly: LAUNCHED",
+    });
+    check(/LAUNCHED/.test(r.text), "a background agent and a background shell are launched");
+    await sleep(3000);
+    check(Boolean(agentShell()) && Boolean(ownShell()), "the agent's shell and the main conversation's shell both run");
+    check(/working in the background: 1 background agent running, main conversation idle and accepting prompts/.test(await listed()),
+      "list_sessions: working in the background, main conversation accepting prompts");
+
+    // 1. Main conversation free: straight in, no Esc.
+    r = await call("send_prompt", { id: s.id, prompt: "Reply with exactly: FREE", wait_seconds: 120 });
+    check(!r.isError && /FREE/.test(r.text) && /the main conversation was free/.test(r.text) && !/interrupted/.test(r.text),
+      "send_prompt goes straight in while the agent runs");
+    check(Boolean(agentShell()), "the agent is still running");
+
+    // 2. Main conversation in a turn: Esc, then the prompt; the agent survives, and the
+    //    prompt is not appended to one an early Esc handed back to the input box.
+    r = await call("send_prompt", { id: s.id, prompt: "Write a 1500-word essay about ocean tides. No tools.", wait_seconds: 0 });
+    r = await call("send_prompt", { id: s.id, prompt: "Reply with exactly: AFTER-ESC", wait_seconds: 120 });
+    check(/Reply from session "[^"]+":\n\nAFTER-ESC\s*(\n|$)/.test(r.text) && /interrupted/.test(r.text) && /1 background agent kept running/.test(r.text),
+      "a running turn is interrupted first, and the agent kept running");
+    const sent = sh(`grep -a '"turnOrigin":"human"' "${tr()}" | tail -n 1`);
+    check(/"content":"Reply with exactly: AFTER-ESC"/.test(sent), "the prompt went in alone, not appended to one the Esc handed back");
+    check(Boolean(agentShell()), "the agent survived the Esc");
+
+    // 3. A prompt pasted as a notification turn opens is answered by that turn.
+    let raced = false;
+    for (let attempt = 0; attempt < 2 && !raced; attempt++) {
+      const from = lines();
+      r = await call("send_prompt", {
+        id: s.id, wait_seconds: 120,
+        prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"quick\", " +
+          "prompt \"Answer with the single word QUICK.\" When its notification arrives, run the Bash command `ls` three times, " +
+          "one call per message, before you reply. Now reply with exactly: LAUNCHED2",
+      });
+      for (let i = 0; i < 300; i++) {
+        if (sh(`tail -n +${from + 1} "${tr()}" | grep -c '"turnOrigin":"task_notification"'`) !== "0") break;
+        await sleep(100);
+      }
+      r = await call("send_prompt", { id: s.id, prompt: "Reply with exactly: RACE", wait_seconds: 120 });
+      raced = /handed to it/.test(r.text);
+      check(/RACE/.test(r.text), `the prompt sent as a notification arrived is answered (attempt ${attempt + 1})`);
+    }
+    check(raced, "send_prompt found a notification turn running and handed the prompt to it, without an Esc");
+
+    // 4. get_reply returns the answer to the prompt sent, not a later notification turn's.
+    r = await call("send_prompt", {
+      id: s.id, wait_seconds: 120,
+      prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"quick2\", " +
+        "prompt \"Answer with the single word QUICK2.\" Then reply with exactly: LAUNCHED3",
+    });
+    for (let i = 0; i < 60; i++) {
+      await sleep(2000);
+      const last = sh(`grep -a '"turnOrigin":"' "${tr()}" | tail -n 1`);
+      if (/task_notification/.test(last) && /\[engine\] turn \d+ end/.test(sh(`grep -a '\\[engine\\] turn' ${STATE}/${s.id}.debug | tail -n 1`))) break;
+    }
+    r = await call("get_reply", { id: s.id, wait_seconds: 10 });
+    check(/Reply from session[\s\S]*\n\nLAUNCHED3/.test(r.text) && /opened by background-agent notifications ran; the last one ended with/.test(r.text),
+      "get_reply returns the prompt's answer, with a note on the notification turn after it");
+    check(/1 background agent still running/.test(r.text), "and says the sleeper is still running");
+
+    // 5. interrupt_session, keeping the agents: nothing to stop in the main conversation.
+    r = await call("interrupt_session", { id: s.id, keep_background_agents: true });
+    check(!r.isError && /only has 1 background agent running, kept as asked/.test(r.text) && Boolean(agentShell()),
+      "interrupt_session with keep_background_agents leaves the agent running");
+
+    // 6. interrupt_session, by default: the agent and its shell stop, the main conversation's shell stays.
+    r = await call("interrupt_session", { id: s.id });
+    check(!r.isError && /stopped 1 background agent/.test(r.text), "interrupt_session stops the background agent");
+    check(/stopped with the agents that launched them: `sleep 300`/.test(r.text) && /background shells still running: `sleep 600`/.test(r.text),
+      "and says which shells stopped with it and which still run");
+    check(/Artifact comment auto-replies/.test(r.text), "and names the shortcut's side effects");
+    check(!agentShell() && Boolean(ownShell()), "the agent's shell is gone, the main conversation's shell still runs");
+    check(/idle, background shell running/.test(await listed()), "list_sessions: idle, background shell running");
+    r = await call("interrupt_session", { id: s.id });
+    check(!r.isError && /nothing to interrupt/.test(r.text) && /background shells were left running/.test(r.text) && Boolean(ownShell()),
+      "with nothing running, interrupt_session does nothing, and leaves the shell");
+
+    const pid = panePid(s.id);
+    r = await call("stop_session", { id: s.id });
+    check(!r.isError && /archive=200/.test(r.text), "stop_session archives it");
+    await sleep(2000);
+    checkGone(s.id, pid);
+    check(!ownShell() && !agentShell(), "no shell of it is left running");
+    check(!recordExists(s.id) && filesLeft(s.id) === "", "the record is removed, with every file of it");
   },
 
   // A Remote Control server recorded by an older version, which this one still has to close.

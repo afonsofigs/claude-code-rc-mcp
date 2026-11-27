@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.0 - 2026-11-27
+
+### Changed
+
+- A session with background agents running (sub-agents, teammates, workflows) takes prompts whenever its main conversation is not in a turn, as at claude.ai/code. Claude Code's status file says `busy` while any agent runs, so `send_prompt` used to press Esc again and again, leave the agents running, and fail with "still busy after pressing Esc". The main conversation is now judged by its own turns: the `[engine] turn <n> start/end` lines of the debug log every session writes, with the transcript as the fallback.
+  - Only background agents running: the prompt goes straight in, with no Esc, and they keep running.
+  - A turn an agent's notification opened is running: the prompt goes in without an Esc too, and that turn, which takes it in, answers it. The same holds when the notification opens its turn just as the prompt is pasted.
+  - The main conversation's own turn is running: it is interrupted first, as before; the agents survive the Esc.
+- `get_reply` returns the answer to the prompt that was sent, even when notification turns ran after it, and adds notes: how many background agents are still running, and what the last notification turn said. It reads from where the prompt's turn started, however much the session did after it.
+- `interrupt_session` stops background agents too, like the stop button at claude.ai/code, with Claude Code's own shortcut (ctrl+x ctrl+k, twice), and confirms they stopped. The shells they started stop with them; the main conversation's background shells (a dev server, say) keep running, and the reply says which shells stopped and which still run. As Claude Code does on that shortcut, it also empties the queue of pending prompts and turns off Artifact comment auto-replies for the rest of the session. The notification turn the stop opens gets 15 seconds to end on its own before an Esc, and the reply says which it was.
+- `list_sessions` shows a session busy only with background agents as `working in the background: 2 background agents running, main conversation idle and accepting prompts` - still starting with `working`.
+
+### Added
+
+- `interrupt_session` takes `keep_background_agents: true`, to stop only the main conversation's turn.
+
+### Fixed
+
+- An Esc that caught a turn before its first output handed that prompt back to the input box, and the next `send_prompt` pasted its own prompt after it, so the session got the two run together. The handed-back prompt is now erased first.
+- A turn cut short while background agents kept the status `busy` was reported as still working for as long as they ran; it is reported as cut short.
+
 ## 1.4.1 - 2026-10-10
 
 ### Changed

@@ -44,7 +44,7 @@ const SESSION_RETENTION_DAYS = parseFloat(process.env.SESSION_RETENTION_DAYS || 
 // Where the per-session records live on the dev server (default ~/.claude-rc-mcp). A second
 // instance - a test one - needs its own, or it would manage the first one's sessions.
 const REMOTE_STATE_DIR = process.env.REMOTE_STATE_DIR || "";
-const VERSION = "1.4.1";
+const VERSION = "1.5.0";
 
 // Run as the server, or imported by the tests for its pure functions - which
 // must not exit on missing configuration nor open a port.
@@ -382,9 +382,11 @@ const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
  *   url      the session URL, as start_session reported it
  *   log      startup log (the pipe is detached once the session is up)
  *   prompt   initial prompt · sys: appended system prompt · send: last prompt sent
- *   pending  remote timestamp of the last send_prompt · tr: cached transcript path
+ *   pending  the last send_prompt: remote time, transcript line, conversation id
+ *   tr       cached transcript path
  *   debug    Claude Code's debug log (`--debug-file`), rewritten on every launch:
- *            the only record of whether claude.ai/code archived the session
+ *            the only record of whether claude.ai/code archived the session, and
+ *            of whether the main conversation is running a turn
  *
  * Resolved to an absolute path once, so it can be interpolated anywhere,
  * including the command tmux runs, without quoting rules of its own.
@@ -433,17 +435,26 @@ const remoteWrite = (path, text) => `printf %s '${b64(text)}' | base64 -d > ${pa
  * a pane or a transcript that shows this very file would contain any fixed
  * marker, and cut the output in the wrong place.
  */
-async function sshSections(build, opts) {
+function sectionMarker() {
   const nonce = randomBytes(6).toString("hex");
-  const r = await sshExec(build((name) => `echo '@@${name}:${nonce}@@'; `), opts);
+  return { nonce, section: (name) => `echo '@@${name}:${nonce}@@'; ` };
+}
+
+function splitSections(text, nonce) {
   const out = {};
   let prev = null;
-  for (const m of r.stdout.matchAll(new RegExp(`@@([A-Z]+):${nonce}@@\\n`, "g"))) {
-    if (prev) out[prev.name] = r.stdout.slice(prev.end, m.index);
+  for (const m of text.matchAll(new RegExp(`@@([A-Z]+):${nonce}@@\\n`, "g"))) {
+    if (prev) out[prev.name] = text.slice(prev.end, m.index);
     prev = { name: m[1], end: m.index + m[0].length };
   }
-  if (prev) out[prev.name] = r.stdout.slice(prev.end);
-  return { ...r, out };
+  if (prev) out[prev.name] = text.slice(prev.end);
+  return out;
+}
+
+async function sshSections(build, opts) {
+  const { nonce, section } = sectionMarker();
+  const r = await sshExec(build(section), opts);
+  return { ...r, out: splitSections(r.stdout, nonce) };
 }
 
 function parseMeta(text) {
@@ -493,13 +504,33 @@ function parseLive(proc, json) {
   };
 }
 
-const isBusy = (live) => live?.status === "busy" || live?.status === "waiting";
 const isIdle = (live) => live?.status === "idle" || live?.status === "shell";
 
-async function readLive(id) {
-  const { out } = await sshSections((section) => liveSections(id, section));
-  return parseLive(out.PROC, out.LIVE);
-}
+/**
+ * Shell fragment, after liveSections (which sets $P), with what mainActivity
+ * reads: the last turn line of the debug log, the last turn-opening and
+ * turn-closing entries of the transcript (found by grep, so a long turn does
+ * not hide them), and - only when the debug log has no turn line - the end of
+ * the transcript. The conversation is the one the status file names, else the
+ * one in <id>.meta.
+ */
+const activitySections = (S, id, section) =>
+  `SID=$( { [ -n "$P" ] && cat ${CLAUDE_DIR}/sessions/"\${P%% *}".json; cat ${S}/${id}.meta; } 2>/dev/null | ` +
+  `grep -o '"sessionId": *"[0-9a-f-]\\{36\\}"' | head -n 1 | grep -o '[0-9a-f-]\\{36\\}'); ` +
+  `TR=; if [ -n "$SID" ]; then ${transcriptLookup(S, id)} fi; ` +
+  section("ENGINE") + `${ENGINE_GREP} ${S}/${id}.debug 2>/dev/null | tail -n 1; ` +
+  section("STARTS") + `[ -n "$TR" ] && grep -a '"turnOrigin":"' "$TR" | tail -n 5; ` +
+  section("DURATIONS") + `[ -n "$TR" ] && grep -a '"subtype":"turn_duration"' "$TR" | tail -n 5; ` +
+  section("TAIL") + `[ -n "$TR" ] && ! ${ENGINE_GREP} -q ${S}/${id}.debug 2>/dev/null && tail -n 40 "$TR"; true; `;
+
+const activityOf = (live, out) =>
+  mainActivity({
+    live,
+    engine: parseEngine(out.ENGINE),
+    starts: parseJsonl(out.STARTS || ""),
+    durations: parseJsonl(out.DURATIONS || ""),
+    tail: parseJsonl(out.TAIL || ""),
+  });
 
 /**
  * The conversation a session that is no longer running was last in, by Claude
@@ -524,24 +555,166 @@ async function lastConversation(id) {
 }
 
 /**
- * Press Esc until the session stops being busy - what the stop button does.
+ * Press Esc until the main conversation stops running a turn or showing a
+ * dialog - what the stop button does to the turn. Background agents are left
+ * alone: an Esc does not touch them, and the status file stays `busy` while
+ * they run, so the main conversation is judged by mainActivity, not by that.
  * One press is given time to land before another: on an idle prompt a second
  * Esc opens the rewind menu, so it only goes out if the first plainly did not
  * take (a dialog on top of a running turn closes one layer per press).
+ *
+ * An Esc that catches a turn before its first output hands the prompt back to
+ * the input box, where the next paste would be appended to it, so that prompt
+ * is erased afterwards (clearRestoredDraft).
  */
-async function interruptTurn(id, live) {
+const stillRunning = (state) => ["waiting", "turn"].includes(state.activity?.state);
+
+async function interruptTurn(S, id, state) {
   const deadline = Date.now() + 15000;
   let pressedAt = 0;
-  while (isBusy(live)) {
-    if (Date.now() >= deadline) return { done: false, live };
+  while (stillRunning(state)) {
+    if (Date.now() >= deadline) return { done: false, state };
     if (Date.now() - pressedAt >= 4000) {
       await sshExec(`tmux send-keys -t rc-${id} Escape`);
       pressedAt = Date.now();
     }
     await sleep(700);
-    live = await readLive(id);
+    state = await readState(S, id);
   }
-  return { done: true, live };
+  if (pressedAt) await clearRestoredDraft(S, id);
+  return { done: true, state };
+}
+
+/**
+ * The prompt an Esc handed back to the input box: that of the last turn, when
+ * a prompt opened it and it got no reply at all - no assistant entry, no
+ * "[Request interrupted by user]". Null when nothing was handed back.
+ */
+function restoredDraft(entries) {
+  const last = splitTurns(mainChain(entries)).findLast((t) => isInput(t[0]));
+  if (!last || !isHuman(last[0]) || last.some((e) => e.type === "assistant") || outcomeOf(last)) return null;
+  return textOf(last[0]);
+}
+
+/**
+ * Keys that erase a draft of this length from Claude Code's input box, from
+ * its end: ctrl+u empties the current screen line, backspace joins it to the
+ * one above. The count assumes screen lines of 40 characters or more, and
+ * errs on the side of too many - on an empty box both keys do nothing. (Its
+ * `chat:clearInput`, ctrl+l, only clears the screen, and `chat:stash`, ctrl+s,
+ * would put the draft back after the next prompt.)
+ */
+function clearDraftKeys(text) {
+  const pairs = Math.min(3000, (text.match(/\n/g) || []).length + Math.ceil(text.length / 40) + 5);
+  return Array(pairs).fill("C-u BSpace").join(" ");
+}
+
+async function clearRestoredDraft(S, id) {
+  const { out } = await sshSections((section) =>
+    `P=$(tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null); ` + activitySections(S, id, section) +
+    section("LAST") + `[ -n "$TR" ] && tail -n 30 "$TR" | grep -av '^{"type":"api-request'; true`
+  );
+  const draft = restoredDraft(parseJsonl(out.LAST || ""));
+  if (draft) await sshExec(`tmux send-keys -t rc-${id} ${clearDraftKeys(draft)}`);
+  return draft;
+}
+
+/**
+ * The background shells a session is running, by its process tree: each Bash
+ * tool call is a `bash -c` child of the claude process that sources a shell
+ * snapshot and `eval`s the command, quoted. Background agents run inside that
+ * process, so their shells are its children too.
+ */
+const SHELL_EVAL_RE = /\/shell-snapshots\/snapshot-[^\s]*[\s\S]*?&& eval '((?:[^']|'\\'')*)' < \/dev\/null/;
+
+function parseShells(panePid, psText) {
+  const procs = [];
+  for (const line of (psText || "").split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (m) procs.push({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] });
+  }
+  const tree = new Set([Number(panePid)]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of procs) if (tree.has(p.ppid) && !tree.has(p.pid)) { tree.add(p.pid); grew = true; }
+  }
+  const isShell = (p) => SHELL_EVAL_RE.test(p.args);
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  return procs
+    .filter((p) => p.pid !== Number(panePid) && tree.has(p.pid) && isShell(p))
+    // A shell started from inside another one is part of that one's command.
+    .filter((p) => !(byPid.has(p.ppid) && isShell(byPid.get(p.ppid))))
+    .map((p) => ({ pid: p.pid, command: p.args.match(SHELL_EVAL_RE)[1].replace(/'\\''/g, "'") }));
+}
+
+async function backgroundShells(id) {
+  const { out } = await sshSections((section) =>
+    section("PID") + `tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null; ` +
+    section("PS") + `ps -ww -e -o pid=,ppid=,args= 2>/dev/null; true`
+  );
+  const pid = (out.PID || "").trim();
+  return /^\d+$/.test(pid) ? parseShells(pid, out.PS) : [];
+}
+
+const shellList = (shells) =>
+  shells.map((s) => `\`${s.command.length > 80 ? `${s.command.slice(0, 77)}...` : s.command}\``).join(", ");
+
+/**
+ * Stop a session's background agents the way its own shortcut does: ctrl+x
+ * ctrl+k, twice within 3 seconds. That stops the agents (local and remote
+ * agents, teammates, workflows) and the shells they started, and leaves the
+ * main conversation's background shells running. Claude Code also empties the
+ * queue of pending prompts, turns off Artifact comment auto-replies for the
+ * rest of the session, and reports the stop as a notification, which opens a
+ * turn of its own: that one is given NOTIFY_GRACE_MS to end before an Esc.
+ * Done when the main conversation is idle on two reads in a row - a
+ * notification turn could open in between.
+ */
+const NOTIFY_GRACE_MS = 15000;
+const KILL_AGENTS = (id) => `tmux send-keys -t rc-${id} C-x C-k && sleep 0.6 && tmux send-keys -t rc-${id} C-x C-k`;
+
+async function stopBackgroundAgents(S, id, state) {
+  const before = await backgroundShells(id);
+  await sshExec(KILL_AGENTS(id));
+  const started = Date.now();
+  let retried = false;
+  let escaped = false;
+  let turnSince = null;
+  let idleReads = 0;
+  while (Date.now() - started < 45000) {
+    await sleep(1000);
+    state = await readState(S, id);
+    const a = state.activity;
+    if (!state.alive || !a) break;
+    if (a.state === "idle") {
+      if (++idleReads >= 2) break;
+      continue;
+    }
+    idleReads = 0;
+    if (a.state === "background") {
+      // The first press shows a "press again" hint for 3s; if the pair missed it, once more.
+      if (!retried && Date.now() - started > 6000) {
+        await sshExec(KILL_AGENTS(id));
+        retried = true;
+      }
+      continue;
+    }
+    turnSince ??= Date.now();
+    if (!escaped && Date.now() - turnSince >= NOTIFY_GRACE_MS) {
+      const r = await interruptTurn(S, id, state);
+      state = r.state;
+      escaped = true;
+    }
+  }
+  const after = await backgroundShells(id);
+  const alive = new Set(after.map((s) => s.pid));
+  return {
+    stopped: state.activity?.state === "idle",
+    state,
+    escaped,
+    survived: after,
+    died: before.filter((s) => !alive.has(s.pid)),
+  };
 }
 
 // --- Session lifecycle ---
@@ -875,9 +1048,32 @@ function mainChain(entries) {
     if (!e || e.isSidechain) return false;
     if (e.type === "user") return !e.isMeta && !e.isCompactSummary;
     if (e.type === "assistant") return e.message?.model !== "<synthetic>" || e.isApiErrorMessage === true;
+    if (e.type === "attachment") return isQueuedPrompt(e);
     return e.type === "system" && e.subtype === "local_command";
   });
 }
+
+/**
+ * A prompt that reached the session while a turn was running. Claude Code
+ * folds it into that turn as a `queued_command` attachment, and the turn's
+ * answer is the answer to it: this is what happens to a prompt pasted just as
+ * a background agent's notification opens a turn. Notifications queued the
+ * same way are not prompts.
+ */
+const isQueuedPrompt = (e) =>
+  e.type === "attachment" && e.attachment?.type === "queued_command" &&
+  (e.attachment.commandMode ?? "prompt") === "prompt" &&
+  (e.attachment.origin?.kind ?? "human") === "human";
+
+/**
+ * Who opened a turn. Claude Code tags the entry with `origin.kind`: "human" for
+ * a prompt (typed, pasted, or sent from claude.ai/code), "task-notification"
+ * for the message it injects when a background agent or shell finishes, which
+ * opens a turn of its own. An untagged entry (older CLIs) counts as human.
+ */
+const NOTIFICATION_RE = /^\s*<task-notification>/;
+const isHuman = (e) =>
+  (e.origin?.kind ?? "human") === "human" && e.turnOrigin !== "task_notification" && !NOTIFICATION_RE.test(textOf(e));
 
 const COMMAND_OUTPUT_RE = /<(local-command|bash)-(stdout|stderr)>([\s\S]*?)<\/\1-\2>/g;
 const COMMAND_OUTPUT_START_RE = /^\s*<(local-command|bash)-(stdout|stderr)>/;
@@ -886,10 +1082,39 @@ const COMMAND_OUTPUT_START_RE = /^\s*<(local-command|bash)-(stdout|stderr)>/;
  * Something that starts a turn: a prompt, or a slash command. The output of a
  * command is logged as a user entry of its own, and is what ends that turn.
  */
+const INTERRUPTED_RE = /^\s*\[Request interrupted by user/;
 const isInput = (e) =>
   e.type === "user"
-    ? !isToolResult(e) && !COMMAND_OUTPUT_START_RE.test(textOf(e))
-    : textOf(e).includes("<command-name>");
+    ? !isToolResult(e) && !COMMAND_OUTPUT_START_RE.test(textOf(e)) && !INTERRUPTED_RE.test(textOf(e))
+    : e.type === "system" && textOf(e).includes("<command-name>");
+
+/** Where the reply to a prompt is anchored: a turn a human opened, or a prompt folded into a running turn. */
+const isPromptInput = (e) => (isInput(e) && isHuman(e)) || isQueuedPrompt(e);
+
+/**
+ * Whether chain[k] opens a turn. Inputs that arrive together - a prompt and a
+ * notification queued while the last turn ran, or the two notices a stop of
+ * background agents sends - are written milliseconds apart and open one turn
+ * between them. A prompt right after another one with no reply in between is
+ * a turn of its own: the earlier one was cut short (an Esc before any output
+ * leaves nothing behind it).
+ */
+const BATCH_MS = 500;
+const opensTurn = (chain, k) =>
+  isInput(chain[k]) &&
+  !(k > 0 && isInput(chain[k - 1]) && Date.parse(chain[k].timestamp) - Date.parse(chain[k - 1].timestamp) <= BATCH_MS);
+
+/** The main-chain entries split into turns, each from the input that opened it. */
+function splitTurns(chain, from = 0) {
+  const turns = [];
+  for (let i = from; i < chain.length;) {
+    let j = chain.findIndex((e, k) => k > i && opensTurn(chain, k));
+    if (j === -1) j = chain.length;
+    turns.push(chain.slice(i, j));
+    i = j;
+  }
+  return turns;
+}
 
 /**
  * How the turn ended, judged by its last entry - or null while it is running.
@@ -923,7 +1148,7 @@ function outcomeOf(turn) {
     const command = slash ? slash[1] : bang ? `!${bang[1]}` : null;
     return { state: "command", command, output: stripAnsi(outputs.map((m) => m[3]).join("\n")).trim() };
   }
-  if (last.type === "user" && /^\[Request interrupted by user/.test(text.trim())) return { state: "interrupted" };
+  if (last.type === "user" && INTERRUPTED_RE.test(text)) return { state: "interrupted" };
   return null;
 }
 
@@ -936,29 +1161,111 @@ function outcomeOf(turn) {
  * answer is not the one that was asked for. A prompt only becomes an entry
  * once the session picks it up, so "no input after the mark" means "not
  * started yet", not "nothing to report".
+ *
+ * The anchor is the first prompt after the mark - ours - and only a prompt: a
+ * background agent's notification opens turns of its own, before or after
+ * ours, and none of them answers what was asked. A prompt that arrived while
+ * such a turn was running is folded into it, and then that turn is the one
+ * that answers it. The turn runs until the next input opens another
+ * (`superseded`); the ones after it are `later`, for the notes.
  */
 function turnAfter(entries, sinceIso) {
   const chain = mainChain(entries);
   let anchor;
   if (sinceIso) {
-    anchor = chain.findLastIndex((e) => isInput(e) && e.timestamp > sinceIso);
+    anchor = chain.findIndex((e) => isPromptInput(e) && e.timestamp > sinceIso);
     // No anchor is only "not started yet" if the window reaches back before the
     // mark. When everything in view is already newer — a turn long enough to
     // have pushed the prompt out of `get_reply`'s initial window — the turn has
     // obviously started.
-    if (anchor === -1 && chain[0]?.timestamp <= sinceIso) return { outcome: null, startedAt: null };
+    if (anchor === -1 && chain[0]?.timestamp <= sinceIso) return { outcome: null, startedAt: null, later: [] };
   } else {
-    anchor = chain.findLastIndex(isInput);
+    anchor = chain.findLastIndex(isPromptInput);
   }
-  const turn = anchor >= 0 ? chain.slice(anchor) : chain;
+  const from = Math.max(anchor, 0);
+  let end = chain.findIndex((e, i) => i > from && opensTurn(chain, i));
+  if (end === -1) end = chain.length;
+  const turn = chain.slice(from, end);
   const said = turn.filter((e) => e.type === "assistant").map(textOf).filter((t) => t.trim());
   return {
     outcome: outcomeOf(turn),
     startedAt: anchor >= 0 ? turn[0].timestamp : null,
     partial: said.pop() || null,
     empty: chain.length === 0,
+    superseded: end < chain.length,
+    later: splitTurns(chain, end).map((t) => ({ human: isHuman(t[0]), startedAt: t[0].timestamp, outcome: outcomeOf(t) })),
   };
 }
+
+// --- What the main conversation is doing ---
+
+/**
+ * Claude Code's status file says `busy` both while the main conversation runs
+ * a turn and while any background agent (local or remote agents, teammates,
+ * workflows) is unfinished, so it cannot tell a session that is free to take a
+ * prompt from one that is not. Its debug log can: every main-conversation turn,
+ * including one a notification opens and one an Esc cuts short before any
+ * output, is logged as `[engine] turn <n> start` and `turn <n> end`. Only whole
+ * lines in the log's own format count.
+ */
+const ENGINE_GREP = `grep -aE '^[0-9TZ:.-]+ \\[DEBUG\\] \\[engine\\] turn [0-9]+ (start|end)( |$)'`;
+const ENGINE_TURN_RE = /^(\S+) \[DEBUG\] \[engine\] turn (\d+) (start|end)(?: |$)/;
+
+/** The last turn line of a debug log: { turn, running, at }, or null when there is none. */
+function parseEngine(text) {
+  let last = null;
+  for (const line of (text || "").split("\n")) {
+    const m = line.trim().match(ENGINE_TURN_RE);
+    if (m) last = { turn: Number(m[2]), running: m[3] === "start", at: m[1] };
+  }
+  return last;
+}
+
+/** Turn-closing entries carry the background agents still unfinished when the turn ended. */
+const isTurnDuration = (e) => e?.type === "system" && e.subtype === "turn_duration" && !e.isSidechain;
+const pendingAgents = (durations) => Number(durations.filter(isTurnDuration).pop()?.pendingBackgroundAgentCount) || 0;
+
+/**
+ * What a running session's main conversation is doing, for deciding whether
+ * a prompt can go straight in:
+ *   idle        status idle or shell: nothing running in the main conversation
+ *   waiting     a question, approval prompt or dialog is open
+ *   turn        a main-conversation turn is running; `notification` when a
+ *               background agent's notification opened it rather than a prompt
+ *   background  busy only because of background work: the main conversation
+ *               is free and takes a prompt as it would when idle
+ * `agents` is how many background agents were unfinished when the last turn
+ * ended (0 when unknown). The debug log decides whether a turn is running;
+ * without it, the transcript does: a last turn with no ending is still
+ * running, and so is one that started out of view. `starts` are turn-opening
+ * entries and `durations` turn-closing ones, in order; `tail` the end of the
+ * transcript, only needed without the debug log.
+ */
+function mainActivity({ live, engine, starts = [], durations = [], tail = [] }) {
+  if (!live) return null;
+  const agents = pendingAgents(durations);
+  if (live.status === "waiting") return { state: "waiting", agents };
+  if (live.status !== "busy") return { state: "idle", agents: 0 };
+  const lastStart = mainChain(starts).filter(isInput).pop() || null;
+  let running;
+  let notification = false;
+  if (engine) {
+    running = engine.running;
+    // The entry that opened this turn, if it is already written: within a
+    // couple of seconds of the log line. When in doubt, a prompt opened it.
+    notification = running && Boolean(lastStart) && !isHuman(lastStart) &&
+      Date.parse(lastStart.timestamp) >= Date.parse(engine.at) - 2000;
+  } else {
+    const turns = splitTurns(mainChain(tail));
+    const last = turns.findLast((t) => isInput(t[0]));
+    running = !last || outcomeOf(last) === null;
+    notification = running && Boolean(last) && !isHuman(last[0]);
+  }
+  if (running) return { state: "turn", notification, agents };
+  return { state: "background", agents };
+}
+
+const agentsText = (n) => (n > 0 ? `${n} background agent${n === 1 ? "" : "s"}` : "background agents or tasks");
 
 /** The project directory recorded at startup, re-validated. */
 function metaDir(meta) {
@@ -1001,18 +1308,31 @@ async function readState(S, id) {
     section("META") + `cat ${S}/${id}.meta 2>/dev/null; echo; ` +
     section("PENDING") + `cat ${S}/${id}.pending 2>/dev/null; echo; ` +
     section("URL") + `cat ${S}/${id}.url 2>/dev/null; echo; ` +
-    section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; true`
+    section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; true; ` +
+    activitySections(S, id, section)
   );
   const alive = (out.ALIVE || "").includes("yes");
   const live = alive ? parseLive(out.PROC, out.LIVE) : null;
   return {
     alive,
     live,
+    activity: activityOf(live, out),
     meta: parseMeta(out.META),
-    pending: (out.PENDING || "").trim() || null,
+    pending: parsePending(out.PENDING),
     url: live?.url || (out.URL || "").trim() || null,
     pane: stripAnsi(out.PANE || ""),
   };
+}
+
+/**
+ * <id>.pending: the remote time of the last send_prompt and how many lines its
+ * transcript had just before the paste, so the reply is read from where its
+ * turn starts however much came after it. Older records hold the time only.
+ */
+function parsePending(text) {
+  const [at, from, sid] = (text || "").trim().split(/\s+/);
+  if (!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(at || "")) return null;
+  return { at, fromLine: /^\d+$/.test(from || "") ? Number(from) : null, sid: UUID_RE.test(sid || "") ? sid : null };
 }
 
 /** Relaunch a conversational session that is not running, in the conversation it was last in. */
@@ -1362,6 +1682,7 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
   const deadline = Date.now() + timeoutMs;
   let entries = [];
   let cursor = fromLine;
+  let endedSeen = null;
   for (;;) {
     const cursorExpr = cursor === null
       ? `LINES=$(wc -l < "$TR" 2>/dev/null || echo 0); START=$(( LINES > ${INITIAL_TAIL_LINES} ? LINES - ${INITIAL_TAIL_LINES} : 0 ))`
@@ -1369,6 +1690,7 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
     const { out } = await sshSections((section) =>
       section("ALIVE") + `tmux has-session -t rc-${id} 2>/dev/null && echo yes; ` +
       liveSections(id, section) +
+      section("ENGINE") + `${ENGINE_GREP} ${S}/${id}.debug 2>/dev/null | tail -n 1; ` +
       section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; ` +
       `SID=${sid}; ` + transcriptLookup(S, id) +
       `${cursorExpr}; ` + section("FROM") + `echo "$START"; ` +
@@ -1401,12 +1723,26 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
 
     // Ending first: a session can finish its turn and exit in the same tick.
     const turn = turnAfter(entries, sinceIso);
-    if (turn.outcome) return { ...turn.outcome, pane };
+    const engine = parseEngine(out.ENGINE);
+    const activity = mainActivity({ live, engine, starts: entries, durations: entries, tail: entries });
+    if (turn.outcome) return { ...turn.outcome, pane, after: afterNotes(turn, activity) };
     if (!alive) return { state: "exited", pane };
     if (live?.status === "waiting") return { state: "waiting", waitingFor: live.waitingFor, pane };
-    if (isIdle(live) && turn.startedAt && live.statusUpdatedAt > Date.parse(turn.startedAt)) {
-      return { state: "ended", partial: turn.partial, pane };
+    // Cut short: another turn opened after ours, or the main conversation is
+    // no longer running one - by the status file when idle, by the debug log
+    // when background agents keep the status busy. The log is only believed on
+    // the second read: the CLI may log the turn's end a moment before the last
+    // entry of the turn reaches the transcript.
+    const engineEnded = engine && !engine.running && turn.startedAt && Date.parse(engine.at) > Date.parse(turn.startedAt);
+    if (
+      turn.startedAt &&
+      (turn.superseded ||
+        (isIdle(live) && live.statusUpdatedAt > Date.parse(turn.startedAt)) ||
+        (engineEnded && endedSeen === engine.turn))
+    ) {
+      return { state: "ended", partial: turn.partial, pane, after: afterNotes(turn, activity) };
     }
+    endedSeen = engineEnded ? engine.turn : null;
     if (isIdle(live) && !sinceIso && turn.empty) return { state: "nothing", pane };
     const dialog = live ? null : startupDialog(pane);
     if (dialog) return { state: "dialog", dialog, pane };
@@ -1427,27 +1763,57 @@ const clip = (text) =>
     ? `${text.slice(0, MAX_REPLY_CHARS)}\n\n… (truncated at ${MAX_REPLY_CHARS} characters)`
     : text;
 
+/**
+ * Said after the answer: background work still running in the session, and
+ * the turns its notifications opened after ours, with what the last one said.
+ * Those turns are never the answer, but they are what the session did next.
+ */
+function afterNotes(turn, activity) {
+  const notes = [];
+  if (activity?.state === "background") {
+    const what = agentsText(activity.agents);
+    notes.push(
+      `${what[0].toUpperCase()}${what.slice(1)} still running in this session. Each one that finishes ` +
+      `opens a new turn there with its result, which is not part of this answer.`
+    );
+  } else if (activity?.state === "turn" && activity.notification) {
+    notes.push("A turn opened by a background agent's notification is running in this session now.");
+  }
+  const after = (turn.later || []).filter((t) => !t.human);
+  const last = after.filter((t) => t.outcome?.state === "done").pop();
+  if (last) {
+    const said = last.outcome.reply.length > 2000 ? `${last.outcome.reply.slice(0, 2000)}…` : last.outcome.reply;
+    notes.push(
+      `Since this answer, ${after.length === 1 ? "a turn" : `${after.length} turns`} opened by background-agent ` +
+      `notifications ran; the last one ended with:\n${said}`
+    );
+  }
+  return notes;
+}
+
 function formatOutcome(id, result, { url, waitedSeconds, notes = [] }) {
+  const trailer = (result.after || []).map((n) => `\n\n(${n})`).join("");
   const lead = notes.map((n) => `(${n})\n\n`).join("");
   const pane = `\n\nPane:\n${paneTail(result.pane || "")}`;
   const link = url ? `\n${url}` : "";
   switch (result.state) {
     case "done":
-      return ok(`${lead}Reply from session "${id}":\n\n${clip(result.reply)}`);
+      return ok(`${lead}Reply from session "${id}":\n\n${clip(result.reply)}${trailer}`);
     case "command":
       return ok(
         `${lead}Session "${id}" ran ${result.command || "the command"}` +
-        (result.output ? `:\n\n${clip(result.output)}` : ` (no output).`)
+        (result.output ? `:\n\n${clip(result.output)}` : ` (no output).`) + trailer
       );
     case "interrupted":
-      return ok(`${lead}The turn in session "${id}" was interrupted before it finished, so there is no answer to collect.`);
+      return ok(`${lead}The turn in session "${id}" was interrupted before it finished, so there is no answer to collect.${trailer}`);
     case "error":
-      return fail(`${lead}The turn in session "${id}" ended with an error: ${result.text}`);
+      return fail(`${lead}The turn in session "${id}" ended with an error: ${result.text}${trailer}`);
     case "ended":
       return ok(
-        `${lead}Session "${id}" is idle, but its last turn ended without a final answer - it was cut short, ` +
-        `typically because the session stopped mid-turn (a server restart, say). Send a new prompt to carry on.` +
-        (result.partial ? `\n\nThe last thing it said:\n${clip(result.partial)}` : "")
+        `${lead}The turn in session "${id}" ended without a final answer - it was cut short: interrupted ` +
+        `(an Esc before it said anything, or a newer prompt), or stopped mid-turn (a server restart, say). ` +
+        `Send a new prompt to carry on.` +
+        (result.partial ? `\n\nThe last thing it said:\n${clip(result.partial)}` : "") + trailer
       );
     case "nothing":
       return ok(`${lead}Session "${id}" is idle and has no turn to report yet.`);
@@ -1494,11 +1860,16 @@ function ago(ms, now = Date.now()) {
  * … ago)" form as a session that is not running, so a single pattern reads
  * how long any session has been sitting there.
  */
-function liveStatusText(live, dialog, now = Date.now()) {
+function liveStatusText(live, dialog, now = Date.now(), activity = null) {
   if (dialog === "trust") return "stuck on the folder trust dialog, not connected to claude.ai/code";
   if (dialog) return "stuck on a startup dialog, not connected to claude.ai/code";
   if (!live) return "running";
   const since = live.statusUpdatedAt ? ` (last active ${ago(live.statusUpdatedAt, now)} ago)` : "";
+  // Still "working…", so whatever treats working sessions as busy keeps doing
+  // so - which they are - while saying that a prompt goes straight in.
+  if (live.status === "busy" && activity?.state === "background") {
+    return `working in the background: ${agentsText(activity.agents)} running, main conversation idle and accepting prompts`;
+  }
   if (live.status === "busy") return "working";
   if (live.status === "waiting") return `waiting for input (${live.waitingFor || "dialog open"})${since}`;
   if (live.status === "shell") return `idle, background shell running${since}`;
@@ -1547,9 +1918,24 @@ Usage guidance:
 - A session that is not running is resumed automatically by \`send_prompt\` and
   \`get_reply\`, with its full conversation; \`resume_session\` does only that.
   Resuming a disconnected session unarchives it at claude.ai/code.
-- \`send_prompt\` on a session that is still busy interrupts the running turn
-  first (like pressing Esc), then sends - one turn at a time. To stop a turn
-  without sending anything, use \`interrupt_session\`.
+- \`send_prompt\` on a session whose main conversation is still running a turn
+  the user started interrupts that turn first (like pressing Esc), then sends -
+  one turn at a time. Background agents (sub-agents, teammates, workflows) do
+  not count: while only they run, the main conversation takes the prompt
+  straight away and they keep running, and a turn one of their notifications
+  opened takes the prompt in and answers it. \`list_sessions\` shows such a
+  session as "working in the background: … main conversation idle and
+  accepting prompts". \`get_reply\` returns the answer to the prompt that was
+  sent, and notes the background agents still running and what the turns their
+  notifications opened afterwards said.
+- To stop without sending anything, use \`interrupt_session\`: it stops the
+  main conversation's turn and its background agents (and the shells they
+  started), and leaves the main conversation's background shells running.
+  Pass \`keep_background_agents: true\` when the user wants only the current
+  turn stopped. Stopping the agents also empties the session's queue of
+  pending prompts and turns off Artifact comment auto-replies for the rest of
+  that session (Claude Code's own stop shortcut does that); say so if it
+  matters to the user.
 - A question, tool-approval prompt or dialog open in a session blocks its turn,
   and \`send_prompt\` / \`get_reply\` will report it instead of an answer. Say so
   rather than retrying: it is answered at claude.ai/code, or dismissed with
@@ -1563,7 +1949,7 @@ Usage guidance:
   with the user before calling either unless they named the id explicitly.
   Both say whether claude.ai/code confirmed the archive; when it did not, pass
   on the URL they give for archiving it by hand. \`interrupt_session\` is the
-  one for "stop what you are doing".
+  one for "stop what you are doing" and "stop the agents".
 - A project folder Claude Code does not trust yet would stop the session on
   its folder trust dialog, so \`start_session\` refuses it before launching
   anything and says what trusting it implies. Relay that and ask; set
@@ -1655,7 +2041,8 @@ function createMcpServer() {
     "Send a follow-up prompt to a Claude Code session on the remote server and return its final answer. " +
       "Use when the user wants to keep working in a session they (or you) already started — 'ask that session to also update the README', 'tell my remote session to run the tests', 'follow up on X' — instead of spinning up a new one. " +
       "The prompt is typed into the live conversation, so the session keeps all of its context and the exchange stays visible at claude.ai/code. " +
-      "If the session is not running (e.g. the dev server restarted) it is resumed first; if it is still busy with a previous turn, that turn is interrupted first (like pressing Esc) - one turn at a time. " +
+      "If the session is not running (e.g. the dev server restarted) it is resumed first; if its main conversation is still running a turn the user started, that turn is interrupted first (like pressing Esc) - one turn at a time. " +
+      "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened takes the prompt in and answers it. " +
       "Long turns do not block: if the answer is not ready within `wait_seconds`, the call returns and `get_reply` collects it afterwards. " +
       "Works on every session `start_session` opens (only a legacy Remote Control server cannot take prompts). Use `list_sessions` to find the id.",
     {
@@ -1689,19 +2076,27 @@ function createMcpServer() {
           }
         }
 
-        // One turn at a time. A prompt pasted into a busy session is not a new
-        // turn: Claude Code folds it into the running one as a queued
-        // attachment, so there is never an entry to anchor the reply on and it
-        // is never recognised. Nor is it what was asked for - the new prompt
-        // supersedes the old one. An open question, approval prompt or dialog
-        // would swallow the paste outright. So either is interrupted first,
-        // exactly like pressing Esc.
-        if (isBusy(state.live)) {
-          const r = await interruptTurn(id, state.live);
+        // One turn at a time. A prompt pasted while a turn the user started is
+        // running would be folded into it, and the new prompt supersedes the
+        // old one; an open question, approval prompt or dialog would swallow
+        // the paste outright. So either is interrupted first, exactly like
+        // pressing Esc. Background agents keep running through that, and on
+        // their own they do not stand in the way: the main conversation takes
+        // a prompt while they work. Nor does a turn one of their notifications
+        // opened: the prompt is folded into it and that turn answers it, where
+        // an Esc would cut short the main conversation's work on the result.
+        const activity = state.activity;
+        if (activity?.state === "waiting" || (activity?.state === "turn" && !activity.notification)) {
+          const r = await interruptTurn(S, id, state);
           if (!r.done) {
-            return fail(`Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(state.pane)}`);
+            return fail(`Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(r.state.pane)}`);
           }
-          notes.push(`the ${state.live.status === "waiting" ? "open dialog was dismissed" : "turn that was still running was interrupted"} first`);
+          notes.push(`the ${activity.state === "waiting" ? "open dialog was dismissed" : "turn that was still running was interrupted"} first`);
+          if (r.state.activity?.state === "background") notes.push(`${agentsText(r.state.activity.agents)} kept running`);
+        } else if (activity?.state === "turn") {
+          notes.push("a turn opened by a background agent's notification was running, so the prompt was handed to it, and its answer is the reply");
+        } else if (activity?.state === "background") {
+          notes.push(`${agentsText(activity.agents)} running in the background; the main conversation was free and took the prompt`);
         } else if (!state.live && startupDialog(state.pane)) {
           // The Enter that submits a prompt would answer it - on the trust dialog, with "No, exit".
           return fail(dialogMessage(id, startupDialog(state.pane), { pane: state.pane }));
@@ -1735,9 +2130,10 @@ function createMcpServer() {
         // The transcript is also measured here, before the paste, so the poll
         // can start reading exactly where the new turn begins.
         const s = await sshExec(
-          `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z); printf %s "$SENT" > ${S}/${id}.pending; ` +
+          `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z); ` +
           `SID=${sid}; ` + transcriptLookup(S, id) +
           `FROM=0; [ -n "$TR" ] && FROM=$(wc -l < "$TR" 2>/dev/null || echo 0); ` +
+          `printf '%s %s %s' "$SENT" "$FROM" "$SID" > ${S}/${id}.pending; ` +
           `${remoteWrite(`${S}/${id}.send`, text)} && ` +
           `tmux load-buffer -b rcbuf-${id} ${S}/${id}.send && ` +
           `tmux paste-buffer -d -p -b rcbuf-${id} -t rc-${id} && ` +
@@ -1766,7 +2162,8 @@ function createMcpServer() {
     "get_reply",
     "Collect the final answer from a Claude Code session on the remote server — the reply to the last `send_prompt`, or to the initial `prompt` a session was started with. " +
       "Use when a previous call reported the session was still working, or when the user asks 'is it done?', 'what did it say?', 'check on that session'. " +
-      "Resumes the session first if it is not running. Waits up to `wait_seconds` for a turn that is still in progress, and reports if the session is instead waiting on a question, approval prompt or dialog, or if its turn was cut short.",
+      "Resumes the session first if it is not running. Waits up to `wait_seconds` for a turn that is still in progress, and reports if the session is instead waiting on a question, approval prompt or dialog, or if its turn was cut short. " +
+      "The answer is always the one to the prompt that was sent, even when background agents' notifications opened turns after it; a note says how many background agents are still running and what the last of those turns said.",
     {
       id: z.string().describe("Full session id from start_session / list_sessions (e.g. 'my-project-a1b2c3')"),
       wait_seconds: z.number().optional().describe("How long to wait if the session is still working (default 90, max 240). Pass 0 to check without waiting."),
@@ -1786,7 +2183,11 @@ function createMcpServer() {
         // No pending marker means nothing was sent through send_prompt, so the
         // turn of interest is whatever the session ran last — typically the
         // prompt it was started with.
-        const result = await waitForReply(S, id, state.meta, state.pending, { timeoutMs: waitSeconds * 1000, sid });
+        // The reply is read from where its turn started, however much the
+        // session did after it, as long as it is still in that conversation.
+        const pending = state.pending;
+        const fromLine = pending?.sid === sid ? pending.fromLine : null;
+        const result = await waitForReply(S, id, state.meta, pending?.at || null, { timeoutMs: waitSeconds * 1000, fromLine, sid });
         const notes = opened.resumed ? ["the session was not running, so it was resumed first"] : [];
         return formatOutcome(id, result, { url: state.url, waitedSeconds: waitSeconds, notes });
       } catch (err) {
@@ -1797,13 +2198,17 @@ function createMcpServer() {
 
   server.tool(
     "interrupt_session",
-    "Interrupt what a Claude Code session on the remote server is doing right now - the same as pressing Esc or the stop button. " +
-      "Use when the user says 'stop', 'cancel that', 'esc', 'abort what it is doing', or to dismiss a question, approval prompt or dialog that is blocking a session. " +
+    "Interrupt what a Claude Code session on the remote server is doing right now - like the stop button: the main conversation's turn (Esc) and its background agents. " +
+      "Use when the user says 'stop', 'cancel that', 'esc', 'abort what it is doing', 'stop the agents', or to dismiss a question, approval prompt or dialog that is blocking a session. " +
+      "Background agents (sub-agents, teammates, workflows) are stopped with Claude Code's own shortcut (ctrl+x ctrl+k), which also stops the shells they started; the main conversation's background shells (a dev server, say) keep running, and the reply says which shells stopped and which are still running. " +
+      "Side effects of that shortcut, as Claude Code does them: the queue of pending prompts is emptied, and Artifact comment auto-replies stay off for the rest of the session. " +
+      "Pass `keep_background_agents: true` when the user only wants the current turn stopped ('stop that turn but let the agents finish'). " +
       "The session stays open and keeps its context, ready for the next `send_prompt`. To end the session itself, use `stop_session` (for good) or `disconnect_session` (resumable).",
     {
       id: z.string().describe("Full session id from start_session / list_sessions (e.g. 'my-project-a1b2c3')"),
+      keep_background_agents: z.boolean().optional().describe("Stop only the main conversation's turn (or dialog) and leave background agents running. Default false: they are stopped too."),
     },
-    async ({ id }) => {
+    async ({ id, keep_background_agents = false }) => {
       try {
         validateId(id);
         const S = await stateDir();
@@ -1820,11 +2225,63 @@ function createMcpServer() {
           const pane = stripAnsi((await sshExec(`tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; true`)).stdout);
           return ok(`Pressed Esc in session "${id}" (its status could not be read to confirm the effect).\n\nPane:\n${paneTail(pane)}`);
         }
-        if (!isBusy(state.live)) return ok(`Session "${id}" is idle - there was nothing to interrupt.`);
-        const was = state.live.status === "waiting" ? `waiting for input (${state.live.waitingFor})` : "working";
-        const r = await interruptTurn(id, state.live);
-        if (!r.done) return fail(`Session "${id}" is still busy after pressing Esc.\n\nPane:\n${paneTail(state.pane)}`);
-        return ok(`Interrupted session "${id}", which was ${was}. It is idle now, with its context intact.`);
+        const a = state.activity;
+        if (a.state === "idle") {
+          return ok(
+            `Session "${id}" is idle - there was nothing to interrupt.` +
+            (state.live.status === "shell" ? " Its background shells were left running." : "")
+          );
+        }
+        const done = [];
+        let current = state;
+        if (stillRunning(current)) {
+          const r = await interruptTurn(S, id, current);
+          if (!r.done) return fail(`Session "${id}" is still busy after pressing Esc.\n\nPane:\n${paneTail(r.state.pane)}`);
+          current = r.state;
+          done.push(
+            a.state === "waiting"
+              ? `dismissed what it was waiting for (${state.live.waitingFor || "dialog open"}), with Esc`
+              : `stopped the turn the main conversation was running${a.notification ? " (one a background agent's notification opened)" : ""}, with Esc`
+          );
+        }
+        const background = current.activity?.state === "background";
+        if (background && keep_background_agents && !done.length) {
+          return ok(
+            `Session "${id}" only has ${agentsText(current.activity.agents)} running, kept as asked - nothing was ` +
+            `interrupted. Its main conversation is free and takes the next \`send_prompt\`.`
+          );
+        }
+        if (background && keep_background_agents) {
+          return ok(
+            `Interrupted session "${id}": ${done.join("; ")}. ${agentsText(current.activity.agents)} kept running, ` +
+            `as asked; the main conversation is free and takes the next \`send_prompt\`.`
+          );
+        }
+        if (background) {
+          const agents = current.activity.agents;
+          const r = await stopBackgroundAgents(S, id, current);
+          if (!r.stopped) {
+            return fail(
+              `Session "${id}": ${done.length ? `${done.join("; ")}, but ` : ""}its background agents did not stop ` +
+              `(ctrl+x ctrl+k, pressed twice).\n\nPane:\n${paneTail(r.state.pane)}`
+            );
+          }
+          done.push(
+            `stopped ${agentsText(agents)} with Claude Code's own shortcut (ctrl+x ctrl+k, twice)` +
+            (r.escaped
+              ? `; the turn that the stop's notification opened did not end within ${NOTIFY_GRACE_MS / 1000}s, so it got an Esc`
+              : "; the turn that the stop's notification opened ended on its own")
+          );
+          done.push(
+            r.died.length ? `shells that stopped with the agents that launched them: ${shellList(r.died)}` : "no shell stopped with them"
+          );
+          done.push(r.survived.length ? `background shells still running: ${shellList(r.survived)}` : "no background shell is running");
+          done.push(
+            "as Claude Code does on that shortcut, it also emptied the queue of pending prompts and turned off " +
+            "Artifact comment auto-replies for the rest of this session (until Claude Code restarts)"
+          );
+        }
+        return ok(`Interrupted session "${id}":\n- ${done.join("\n- ")}\n\nIt is idle now, with its context intact.`);
       } catch (err) {
         return fail(`interrupt_session error: ${err.message}`);
       }
@@ -1879,6 +2336,7 @@ function createMcpServer() {
   server.tool(
     "list_sessions",
     "List the Claude Code sessions on the remote server: the running ones, with their URL, mode and whether they are working, idle or waiting for input (and since when), " +
+      "and whether one that is working is only working in the background - background agents running while its main conversation is idle and accepts prompts - " +
       "and the conversational ones that are no longer running (disconnected, or after a dev server restart), which `send_prompt` / `get_reply` / `resume_session` pick up again. " +
       "`conversational` sessions are the ones `send_prompt` / `get_reply` can talk to. " +
       "Use when the user asks 'what sessions are running', 'do I have a session for X', before `start_session` to avoid duplicates, " +
@@ -1888,14 +2346,19 @@ function createMcpServer() {
     async () => {
       try {
         const S = await stateDir();
+        // A busy session may be busy only with background agents: what its
+        // main conversation is doing is read for those alone.
+        const { nonce, section } = sectionMarker();
         const remote =
           `for f in ${S}/*.meta; do [ -f "$f" ] || continue; id=$(basename "$f" .meta); ` +
           `m=$(base64 < "$f" | tr -d '\\n'); u=$(cat ${S}/"$id".url 2>/dev/null); ` +
           `if tmux has-session -t "rc-$id" 2>/dev/null; then ` +
           `P=$(tmux display -p -t "rc-$id" '#{pane_pid} #{session_created}' 2>/dev/null); ` +
-          `L=$(cat ${CLAUDE_DIR}/sessions/"\${P%% *}".json 2>/dev/null | base64 | tr -d '\\n'); C=; ` +
+          `J=$(cat ${CLAUDE_DIR}/sessions/"\${P%% *}".json 2>/dev/null); ` +
+          `L=$(printf %s "$J" | base64 | tr -d '\\n'); C=; A=; ` +
           `[ -z "$L" ] && C=$(tmux capture-pane -p -S -40 -t "rc-$id" 2>/dev/null | base64 | tr -d '\\n'); ` +
-          `echo "ON $id \${P:-- -} \${L:--} $m \${u:--} \${C:--}"; ` +
+          `case "$J" in *'"status":"busy"'*) A=$( { ${activitySections(S, '"$id"', section)} } | base64 | tr -d '\\n');; esac; ` +
+          `echo "ON $id \${P:-- -} \${L:--} $m \${u:--} \${C:--} \${A:--}"; ` +
           `else sid=$(grep -o '"sessionId": *"[0-9a-f-]*"' "$f" | cut -d'"' -f4); t=; ` +
           `[ -n "$sid" ] && t=$(find ${CLAUDE_PROJECTS_DIR} -maxdepth 2 -name "$sid.jsonl" -printf '%T@\\n' 2>/dev/null | head -n 1); ` +
           `echo "OFF $id \${sid:--} \${t:-0} $m \${u:--}"; fi; done; ` +
@@ -1912,8 +2375,9 @@ function createMcpServer() {
           const [kind, id, ...f] = line.trim().split(" ");
           if (!ID_RE.test(id || "")) continue;
           if (kind === "ON") {
-            const [pid, created, liveB64, metaB64, url, paneB64] = f;
+            const [pid, created, liveB64, metaB64, url, paneB64, activityB64] = f;
             const live = parseLive(`${pid} ${created}`, fromB64(liveB64));
+            const activity = live ? activityOf(live, splitSections(fromB64(activityB64), nonce)) : null;
             const meta = parseMeta(fromB64(metaB64));
             const moved = followConversation(meta, live);
             if (moved) followed.push(remoteWrite(`${S}/${id}.meta`, JSON.stringify(moved)));
@@ -1924,7 +2388,7 @@ function createMcpServer() {
             if (meta?.mode === "session" && expiringFor > 120000 && !expiring.has(id)) {
               toExpire.push({ id, state: { alive: true, meta, live, url: sessionUrl } });
             }
-            sessions.push({ id, running: true, meta, live, dialog, url: sessionUrl, expiring: Boolean(meta?.expiringSince) });
+            sessions.push({ id, running: true, meta, live, activity, dialog, url: sessionUrl, expiring: Boolean(meta?.expiringSince) });
             known.add(id);
           } else if (kind === "OFF") {
             const [sid, mtime, metaB64, url] = f;
@@ -1972,7 +2436,7 @@ function createMcpServer() {
                 ? `not running${idle}, NOT archived at claude.ai/code (${flagReason(s.meta)}). ` +
                   `Archive it by hand${s.url ? " at the URL below" : " at https://claude.ai/code"}; stop_session removes it from this list`
                 : s.running
-                  ? (s.meta?.mode === "session" ? liveStatusText(s.live, s.dialog) : "running")
+                  ? (s.meta?.mode === "session" ? liveStatusText(s.live, s.dialog, Date.now(), s.activity) : "running")
                   : `${s.meta?.archivedAt ? "disconnected (archived at claude.ai/code)" : "not running"}${idle}, resumable`;
             return `• ${s.id}  -  ${kind} · ${state}${s.url ? `\n    ${s.url}` : ""}`;
           })
@@ -2235,4 +2699,5 @@ export {
   startupDialog, TRUST_YES_SELECTED_RE, dialogMessage, untrustedMessage, trustedBy,
   archiveOutcome, serverArchiveOutcome, bridgeConnected, archiveLine, formatOutcome,
   expiryAction, flagReason, ago, liveStatusText,
+  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftKeys,
 };

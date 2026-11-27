@@ -5,6 +5,7 @@ import {
   parseLive, parseJsonl, turnAfter, startupDialog, TRUST_YES_SELECTED_RE, trustedBy,
   archiveOutcome, serverArchiveOutcome, bridgeConnected, archiveLine, formatOutcome,
   expiryAction, flagReason, ago, liveStatusText,
+  parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftKeys,
 } from "../server.js";
 
 const fixture = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), "utf-8");
@@ -270,4 +271,188 @@ test("the running and the stopped forms share one pattern", () => {
   const re = /\(last active (\d+)([smhd]) ago\)/;
   const t = Date.parse("2026-10-10T12:00:00Z");
   assert.deepEqual(liveStatusText({ status: "idle", statusUpdatedAt: t - 8 * 3600 * 1000 }, null, t).match(re).slice(1), ["8", "h"]);
+});
+
+// --- Background agents (fixtures recorded from Claude Code 2.1.332) ---
+//
+// background-agents.jsonl is a real main-chain transcript, trimmed to the
+// fields the server reads: a background agent is launched; a prompt goes in
+// while it runs (C-DONE); a prompt pasted during a turn without tool calls
+// waits in the queue and gets a turn of its own (Q-DONE); the agent's
+// notification opens a turn; a second agent is stopped with ctrl+x ctrl+k
+// (two notices, one turn); a prompt pasted during a turn with tool calls is
+// folded into it (M-DONE); and one pasted as a notification turn opens is
+// folded into that turn, which answers it (N-DONE). The debug log holds the
+// same session's `[engine]` turn lines.
+
+const TRANSCRIPT = parseJsonl(fixture("background-agents.jsonl"));
+const ENGINE_LOG = fixture("background-agents.debug.txt");
+const until = (iso) => TRANSCRIPT.filter((e) => e.timestamp <= iso);
+const engineUntil = (iso) => ENGINE_LOG.split("\n").filter((l) => l.slice(0, 24) <= iso).join("\n");
+const busy = { status: "busy" };
+const activityAt = (iso, live = busy) =>
+  mainActivity({ live, engine: parseEngine(engineUntil(iso)), starts: until(iso), durations: until(iso), tail: until(iso) });
+const fallbackAt = (iso, live = busy) => mainActivity({ live, engine: null, starts: until(iso), durations: until(iso), tail: until(iso) });
+
+test("the debug log's last turn line says whether a turn is running", () => {
+  assert.deepEqual(parseEngine(ENGINE_LOG), { turn: 10, running: false, at: "2026-11-27T17:47:09.586Z" });
+  assert.equal(parseEngine(engineUntil("2026-11-27T17:45:52.000Z")).running, true);
+  assert.equal(parseEngine(""), null);
+  // Only whole lines in the log's own format count, not one quoted elsewhere.
+  assert.equal(parseEngine("2026-11-27T17:00:00.000Z [DEBUG] Hook output: [engine] turn 9 start"), null);
+});
+
+test("busy with only a background agent running: the main conversation is free", () => {
+  assert.deepEqual(activityAt("2026-11-27T17:45:25.000Z"), { state: "background", agents: 1 });
+});
+
+test("busy with a turn the user started: the main conversation is not free", () => {
+  assert.deepEqual(activityAt("2026-11-27T17:45:52.000Z"), { state: "turn", notification: false, agents: 1 });
+});
+
+test("a turn a notification opened is told apart from one a prompt opened", () => {
+  assert.equal(activityAt("2026-11-27T17:46:09.500Z").notification, true);
+  assert.equal(activityAt("2026-11-27T17:47:08.000Z").notification, true);
+});
+
+test("idle, shell and waiting come from the status file whatever the log says", () => {
+  assert.equal(activityAt("2026-11-27T17:45:52.000Z", { status: "idle" }).state, "idle");
+  assert.equal(activityAt("2026-11-27T17:45:52.000Z", { status: "shell" }).state, "idle");
+  assert.equal(activityAt("2026-11-27T17:45:25.000Z", { status: "waiting" }).state, "waiting");
+  assert.equal(mainActivity({ live: null }), null);
+});
+
+// The transcript is what decides when the debug log has no turn line.
+test("fallback: a last turn that ended means only background work is running", () => {
+  assert.deepEqual(fallbackAt("2026-11-27T17:45:25.000Z"), { state: "background", agents: 1 });
+  assert.equal(fallbackAt("2026-11-27T17:47:10.000Z").state, "background");
+});
+
+test("fallback: a last turn with no ending is running, and who opened it is known", () => {
+  assert.deepEqual(fallbackAt("2026-11-27T17:45:52.000Z"), { state: "turn", notification: false, agents: 1 });
+  assert.deepEqual(fallbackAt("2026-11-27T17:46:09.500Z"), { state: "turn", notification: true, agents: 1 });
+});
+
+test("fallback: a turn whose start is out of view, or no transcript at all, counts as running", () => {
+  const midTurn = until("2026-11-27T17:46:59.960Z").filter((e) => e.timestamp > "2026-11-27T17:46:56.000Z");
+  assert.equal(mainActivity({ live: busy, engine: null, tail: midTurn }).state, "turn");
+  assert.equal(mainActivity({ live: busy, engine: null }).state, "turn");
+});
+
+test("a prompt sent while an agent ran gets its own answer, not a notification turn's", () => {
+  const turn = turnAfter(TRANSCRIPT, "2026-11-27T17:45:25.000Z");
+  assert.deepEqual(turn.outcome, { state: "done", reply: "C-DONE" });
+  assert.equal(turn.superseded, true);
+  assert.ok(turn.later.some((t) => !t.human && t.outcome?.state === "done"));
+});
+
+test("a prompt pasted as a notification turn opens is folded into it, and that turn answers it", () => {
+  assert.deepEqual(turnAfter(TRANSCRIPT, "2026-11-27T17:47:08.000Z").outcome, { state: "done", reply: "N-DONE" });
+});
+
+test("a prompt folded into a running turn, or queued until it ends, is still the anchor", () => {
+  assert.deepEqual(turnAfter(TRANSCRIPT, "2026-11-27T17:46:58.000Z").outcome, { state: "done", reply: "M-DONE" });
+  const queued = turnAfter(until("2026-11-27T17:46:09.130Z"), "2026-11-27T17:45:53.000Z");
+  assert.equal(queued.startedAt, "2026-11-27T17:46:04.762Z");
+  assert.equal(queued.outcome.state, "done");
+});
+
+test("with no send mark, the last prompt's turn is the one reported", () => {
+  assert.deepEqual(turnAfter(TRANSCRIPT, null).outcome, { state: "done", reply: "N-DONE" });
+  assert.deepEqual(turnAfter(until("2026-11-27T17:46:14.000Z"), null).outcome, { state: "done", reply: "LAUNCHED2" });
+  assert.equal(turnAfter(until("2026-11-27T17:46:12.000Z"), null).outcome, null);
+});
+
+test("notices that arrive together make one turn", () => {
+  const turn = turnAfter(TRANSCRIPT, "2026-11-27T17:46:11.000Z");
+  assert.deepEqual(turn.outcome, { state: "done", reply: "LAUNCHED2" });
+  assert.equal(turn.later[0].human, false);
+  assert.match(turn.later[0].outcome.reply, /sleeper2/);
+});
+
+test("an answer that quotes a slash command does not open a turn", () => {
+  const prompt = entry("user", "how do I compact?", { timestamp: "2026-10-10T10:00:01.000Z" });
+  const answer = entry("assistant", [{ type: "text", text: "Type <command-name>/compact</command-name>." }], {
+    timestamp: "2026-10-10T10:00:02.000Z", message: { stop_reason: "end_turn" },
+  });
+  const turn = turnAfter([prompt, answer], "2026-10-10T10:00:00.000Z");
+  assert.equal(turn.outcome.state, "done");
+  assert.equal(turn.superseded, false);
+});
+
+test("a prompt with no ending, followed by another, was cut short", () => {
+  const first = entry("user", "first", { timestamp: "2026-10-10T10:00:01.000Z" });
+  const second = entry("user", "second", { timestamp: "2026-10-10T10:00:05.000Z" });
+  const turn = turnAfter([first, second], "2026-10-10T10:00:00.000Z");
+  assert.equal(turn.outcome, null);
+  assert.equal(turn.superseded, true);
+});
+
+test("after the answer: background agents still running, and what the last notification turn said", () => {
+  const turn = turnAfter(TRANSCRIPT, "2026-11-27T17:45:25.000Z");
+  const notes = afterNotes(turn, { state: "background", agents: 2 });
+  assert.match(notes[0], /^2 background agents still running/);
+  assert.match(notes[1], /turns opened by background-agent notifications ran; the last one ended with:\nN-DONE$/);
+  assert.match(afterNotes({ later: [] }, { state: "turn", notification: true, agents: 0 })[0], /notification is running/);
+  assert.deepEqual(afterNotes({ later: [] }, { state: "idle", agents: 0 }), []);
+  const text = textOf(formatOutcome("s-1", { state: "done", reply: "C-DONE", after: notes }, { waitedSeconds: 30 }));
+  assert.match(text, /C-DONE\n\n\(2 background agents still running/);
+});
+
+test("list_sessions: background work only still reads as working, for the routine", () => {
+  const busyRe = /^(working|running)/;
+  const idleRe = /^(idle|waiting for input)/;
+  const bg = liveStatusText(busy, null, Date.now(), { state: "background", agents: 2 });
+  assert.equal(bg, "working in the background: 2 background agents running, main conversation idle and accepting prompts");
+  assert.match(bg, busyRe);
+  assert.doesNotMatch(bg, idleRe);
+  assert.match(liveStatusText(busy, null, Date.now(), { state: "background", agents: 0 }), /background agents or tasks running/);
+  assert.equal(liveStatusText(busy, null, Date.now(), { state: "turn", notification: false, agents: 2 }), "working");
+});
+
+test("background shells are read from the claude process's own bash children", () => {
+  const snap = (cmd) =>
+    `/bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true && ` +
+    `{ \\builtin unalias -- 'which'; } >/dev/null 2>&1 || true && eval '${cmd}' < /dev/null && pwd -P >| /tmp/claude-4fe2-cwd`;
+  const ps = [
+    "100 90 claude --rc s",
+    `200 100 ${snap("npm run dev")}`,
+    "201 200 sleep 400",
+    `300 100 ${snap("echo '\\''hi'\\''")}`,
+    "400 100 node /usr/lib/some-mcp-server.js",
+    `500 1 ${snap("sleep 9")}`,
+  ].join("\n");
+  assert.deepEqual(parseShells("100", ps), [
+    { pid: 200, command: "npm run dev" },
+    { pid: 300, command: "echo 'hi'" },
+  ]);
+  assert.deepEqual(parseShells("100", ""), []);
+});
+
+test("an Esc before any reply hands the prompt back; one after a reply does not", () => {
+  const prompt = entry("user", "Write an essay.\nNo tools.", { timestamp: "2026-10-10T10:00:01.000Z" });
+  assert.equal(restoredDraft([prompt]), "Write an essay.\nNo tools.");
+  const said = entry("assistant", [{ type: "text", text: "Tides are" }], { timestamp: "2026-10-10T10:00:03.000Z" });
+  assert.equal(restoredDraft([prompt, said]), null);
+  const marker = entry("user", [{ type: "text", text: "[Request interrupted by user]" }], { timestamp: "2026-10-10T10:00:02.000Z" });
+  assert.equal(restoredDraft([prompt, marker]), null);
+  // A notification turn is nobody's draft, and the recorded session ends on a full turn.
+  assert.equal(restoredDraft(until("2026-11-27T17:46:09.200Z")), null);
+  assert.equal(restoredDraft(TRANSCRIPT), null);
+});
+
+test("the keys that erase a draft err on the side of too many", () => {
+  const keys = (text) => clearDraftKeys(text).split(" ").length / 2;
+  assert.equal(keys("short"), 6);
+  assert.equal(keys("a\nb\nc"), 8);
+  assert.ok(keys("x".repeat(4000)) >= 100);
+  assert.equal(keys("x".repeat(10 ** 6)), 3000);
+});
+
+test("the pending mark: time, transcript line and conversation, or the time alone from older records", () => {
+  assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z 512 2f8bd080-2260-4185-95b2-c821808e7915"), {
+    at: "2026-11-27T17:45:25.000Z", fromLine: 512, sid: "2f8bd080-2260-4185-95b2-c821808e7915",
+  });
+  assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z\n"), { at: "2026-11-27T17:45:25.000Z", fromLine: null, sid: null });
+  assert.equal(parsePending(""), null);
 });
