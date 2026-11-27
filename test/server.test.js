@@ -7,7 +7,7 @@ import {
   expiryAction, flagReason, ago, liveStatusText,
   parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
   stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
-  waitForReply, setExecForTests,
+  waitForReply, setExecForTests, parseYield, waitingInYield,
 } from "../server.js";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "node:fs";
@@ -530,9 +530,9 @@ test("a turn another agent's message opened is a turn of its own, never the answ
 
 test("before a send, Esc goes to a turn the user started or a dialog, never to a notification turn", () => {
   const st = (activity) => ({ activity });
-  assert.equal(stillRunning(st({ state: "turn", notification: false }), { notifications: false }), true);
-  assert.equal(stillRunning(st({ state: "turn", notification: true }), { notifications: false }), false);
-  assert.equal(stillRunning(st({ state: "waiting" }), { notifications: false }), true);
+  assert.equal(stillRunning(st({ state: "turn", notification: false }), { takers: false }), true);
+  assert.equal(stillRunning(st({ state: "turn", notification: true }), { takers: false }), false);
+  assert.equal(stillRunning(st({ state: "waiting" }), { takers: false }), true);
   assert.equal(stillRunning(st({ state: "turn", notification: true })), true);
   assert.equal(stillRunning(st({ state: "background" })), false);
 });
@@ -632,9 +632,8 @@ test("the pending mark: time, transcript line and conversation, or the time alon
 
 // waitForReply as a whole, its remote side run by a local bash: a dev server
 // laid out in a temp dir, with a tmux that only answers what is asked of it.
-async function withFakeServer(transcriptLines, status, run) {
+async function withFakeServer(transcriptLines, status, run, sid = "2f8bd080-2260-4185-95b2-c821808e7915") {
   const root = mkdtempSync(join(tmpdir(), "rc-mcp-wait-"));
-  const sid = "2f8bd080-2260-4185-95b2-c821808e7915";
   const S = join(root, "state");
   const bin = join(root, "bin");
   for (const d of [S, bin, join(root, "claude", "sessions"), join(root, "claude", "projects", "-p")]) mkdirSync(d, { recursive: true });
@@ -672,4 +671,208 @@ test("get_reply reads a long turn to its end before judging it, from the paste l
     waitForReply(S, "s-1", { mode: "session", sessionId: sid }, at(0), { timeoutMs: 0, fromLine: 0, sid }));
   assert.equal(result.state, "done");
   assert.equal(result.reply, "FINAL");
+});
+
+// --- Waiting in a Yield (fixtures recorded from Claude Code 2.1.332) ---
+//
+// yield.jsonl is a real main transcript, trimmed like background-agents.jsonl:
+// a prompt launches a background agent and waits for it in a Yield; a prompt
+// pasted during the wait ends it, and the same turn answers it (DURING-YIELD).
+// This CLI wrote the main conversation's Yield call only with its result, so
+// during the wait the file held its first three lines. yield-subagent.jsonl is
+// the agent's own transcript, which waits in a Yield of its own (written at
+// once). yield.debug.txt holds the session's `[engine]` and `[Stall]` lines.
+
+const Y_LINES = fixture("yield.jsonl").trim().split("\n");
+const Y_LOG = fixture("yield.debug.txt").trim().split("\n");
+const Y_SID = "b894dd9f-a91c-49a7-8d46-472e792073a7";
+const MAIN_YIELD = "toolu_01Eu2f5bktAUEvFHxhA9UJUN";
+const SUB_YIELD = "toolu_014JwzDiSvT3fqLeZkkh3jAg";
+const DURING = "2026-11-27T19:48:34.000Z";
+
+/**
+ * The fragment readState and list_sessions send, run against the fixtures as
+ * the dev server holds them at `upTo`. The sub-agent's transcript is in its
+ * conversation's folder ("here"), in another conversation's (as after a
+ * /clear), or absent; `quote` adds one that only quotes the main Yield's id.
+ */
+function yieldFragment({ upTo = DURING, lines = Y_LINES.slice(0, 3), subagent = "here", quote = false, log = Y_LOG, runs = 1, seed = "" }) {
+  const root = mkdtempSync(join(tmpdir(), "rc-mcp-yield-"));
+  try {
+    const S = join(root, "state");
+    const dir = join(root, "claude", "projects", "-p");
+    mkdirSync(S);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${Y_SID}.jsonl`), lines.join("\n") + "\n");
+    const agents = (sid) => {
+      mkdirSync(join(dir, sid, "subagents"), { recursive: true });
+      return join(dir, sid, "subagents");
+    };
+    if (subagent) {
+      const at = agents(subagent === "here" ? Y_SID : "0e8f2a52-1111-4222-8333-944455556666");
+      copyFileSync(new URL("fixtures/yield-subagent.jsonl", import.meta.url), join(at, "agent-a881e3e2d9f9f3e8d.jsonl"));
+    }
+    if (quote) {
+      writeFileSync(join(agents(Y_SID), "agent-reader.jsonl"), JSON.stringify({
+        type: "user", timestamp: "2026-11-27T19:47:00.000Z", isSidechain: true,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_x", content: `{"type":"tool_use","id":"${MAIN_YIELD}"} is in the log` }] },
+      }) + "\n");
+    }
+    writeFileSync(join(S, "s-1.meta"), JSON.stringify({ mode: "session", sessionId: Y_SID }));
+    if (seed) writeFileSync(join(S, "s-1.yield"), seed);
+    writeFileSync(join(S, "s-1.debug"), log.filter((l) => l.slice(0, 24) <= upTo).join("\n") + "\n");
+    const { nonce, section } = sectionMarker();
+    let out;
+    for (let i = 0; i < runs; i++) {
+      out = splitSections(execFileSync("bash", ["-c", `P=; ${activitySections(S, "s-1", section)}`], {
+        encoding: "utf-8", env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, "claude") },
+      }), nonce);
+    }
+    let cache = "";
+    try { cache = readFileSync(join(S, "s-1.yield"), "utf-8"); } catch { /* none */ }
+    return { out, cache };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const waiting = { state: "turn", notification: false, agents: 0, yielding: true };
+const notWaiting = { state: "turn", notification: false, agents: 0 };
+
+test("waiting in a Yield: the main conversation's own wait is found, a sub-agent's is not", () => {
+  const { out, cache } = yieldFragment({});
+  assert.deepEqual(parseYield(out.YIELD), { at: "2026-11-27T19:46:21.915Z", id: MAIN_YIELD });
+  assert.deepEqual(activityOf(busy, out), waiting);
+  // Each call's owner is found once, and kept.
+  assert.deepEqual(cache.trim().split("\n").sort(), [`${MAIN_YIELD} main`, `${SUB_YIELD} other`].sort());
+  assert.deepEqual(activityOf(busy, yieldFragment({ runs: 2 }).out), waiting);
+  // Without the sub-agent's transcript, its wait cannot be told from the main one's.
+  assert.equal(parseYield(yieldFragment({ subagent: false }).out.YIELD).id, SUB_YIELD);
+});
+
+test("a sub-agent's Yield is its own wherever its transcript is, and a quoted id proves nothing", () => {
+  // A sub-agent alone waiting while the main conversation's turn runs.
+  const onlySub = Y_LOG.filter((l) => !l.includes(`tool=Yield toolUseId=${MAIN_YIELD}`));
+  assert.equal(parseYield(yieldFragment({ log: onlySub }).out.YIELD), null);
+  // Started before a /clear, it keeps its transcript in the old conversation's folder.
+  assert.equal(parseYield(yieldFragment({ log: onlySub, subagent: "elsewhere" }).out.YIELD), null);
+  // A transcript that only quotes the main conversation's id does not make it another agent's.
+  assert.deepEqual(activityOf(busy, yieldFragment({ quote: true }).out), waiting);
+  // A CLI that keeps sub-agents' entries in the main transcript marks them as sidechain.
+  const sideLine = fixture("yield-subagent.jsonl").trim().split("\n").find((l) => l.includes(SUB_YIELD));
+  assert.equal(parseYield(yieldFragment({ log: onlySub, subagent: false, lines: [...Y_LINES.slice(0, 3), sideLine] }).out.YIELD), null);
+  assert.equal(parseYield(yieldFragment({ log: onlySub, subagent: false }).out.YIELD).id, SUB_YIELD);
+});
+
+test("a Yield that ended, or a turn that ended, is no wait", () => {
+  // The log line of its end, a moment before the turn's.
+  const ended = yieldFragment({ upTo: "2026-11-27T19:48:35.500Z" });
+  assert.equal(parseYield(ended.out.YIELD), null);
+  assert.deepEqual(activityOf(busy, ended.out), notWaiting);
+  // Its result already in the transcript, the log notwithstanding.
+  assert.deepEqual(activityOf(busy, yieldFragment({ lines: Y_LINES.slice(0, 5) }).out), notWaiting);
+  // The turn over, the log is not even read for waits.
+  const after = yieldFragment({ upTo: "2026-11-27T19:48:37.000Z", lines: Y_LINES });
+  assert.equal(after.out.YIELD.trim(), "");
+  assert.deepEqual(activityOf(busy, after.out), { state: "background", agents: 1 });
+});
+
+test("a Yield only counts once settled, and only in the turn that is running", () => {
+  // The main conversation's own, started a moment ago, while its turn runs.
+  const now = new Date().toISOString();
+  const fresh = Y_LOG.filter((l) => l.slice(0, 24) <= DURING).map((l) => (l.includes(MAIN_YIELD) ? l.replace(/^\S+/, now) : l));
+  assert.equal(parseYield(yieldFragment({ log: fresh, upTo: "9999" }).out.YIELD), null);
+  assert.equal(parseYield(yieldFragment({ log: fresh.map((l) => l.replace(now, "2026-11-27T19:46:21.915Z")), upTo: "9999" }).out.YIELD).id, MAIN_YIELD);
+  // One left from an earlier turn.
+  const earlier = [Y_LOG[3], "2026-11-27T19:47:00.000Z [DEBUG] [engine] turn 2 start"];
+  assert.equal(parseYield(yieldFragment({ log: earlier, upTo: "9999" }).out.YIELD), null);
+  assert.equal(parseYield(""), null);
+  assert.equal(parseYield("not a line"), null);
+  // Ids are taken as the log writes them, whatever their prefix.
+  assert.deepEqual(parseYield(`2026-11-27T19:46:21.915Z abc_123\n2026-11-27T19:46:20.000Z ${MAIN_YIELD}`), { at: "2026-11-27T19:46:21.915Z", id: "abc_123" });
+  const yielding = { at: "2026-11-27T19:46:21.915Z", id: MAIN_YIELD };
+  const engine = (at) => ({ turn: 1, running: true, at });
+  assert.equal(mainActivity({ live: busy, engine: engine("2026-11-27T19:46:19.124Z"), yielding }).yielding, true);
+  assert.equal(mainActivity({ live: busy, engine: engine("2026-11-27T19:47:00.000Z"), yielding }).yielding, undefined);
+  // Idle, waiting on a dialog, or no turn running: whatever the log says.
+  assert.equal(mainActivity({ live: { status: "idle" }, engine: engine("2026-11-27T19:46:19.124Z"), yielding }).state, "idle");
+  assert.equal(mainActivity({ live: { status: "waiting" }, engine: engine("2026-11-27T19:46:19.124Z"), yielding }).state, "waiting");
+  assert.equal(mainActivity({ live: busy, engine: { turn: 1, running: false, at: "2026-11-27T19:46:30.000Z" }, yielding }).state, "background");
+});
+
+test("the main transcript has the last word: a tool still running, or anything written after the call, is no wait", () => {
+  const engine = { turn: 1, running: true, at: "2026-11-27T19:46:19.124Z" };
+  const yielding = { at: "2026-11-27T19:46:21.915Z", id: "toolu_other" };
+  const entries = parseJsonl(Y_LINES.slice(0, 3).join("\n"));
+  assert.equal(waitingInYield(yielding, engine, entries), true);
+  // A foreground tool of the main conversation, started before an agent's Yield, still running.
+  const bash = { type: "assistant", timestamp: "2026-11-27T19:46:21.000Z", isSidechain: false,
+    message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_bash", name: "Bash", input: {} }], stop_reason: "tool_use" } };
+  assert.equal(waitingInYield(yielding, engine, [...entries, bash]), false);
+  // A Yield call written as soon as it was made is no obstacle.
+  const call = { ...bash, message: { ...bash.message, content: [{ type: "tool_use", id: "toolu_other", name: "Yield", input: {} }] } };
+  assert.equal(waitingInYield(yielding, engine, [...entries, call]), true);
+  // The main conversation moved on after the call started.
+  assert.equal(waitingInYield(yielding, engine, [...entries, { ...bash, timestamp: "2026-11-27T19:46:30.000Z", message: { role: "assistant", content: [{ type: "text", text: "x" }] } }]), false);
+  // A tool left without a result by an earlier turn does not count.
+  assert.equal(waitingInYield(yielding, engine, [{ ...bash, timestamp: "2026-11-27T19:40:00.000Z" }, ...entries]), true);
+  assert.equal(waitingInYield(null, engine, entries), false);
+});
+
+test("get_reply notes a wait that opened after the answer", async () => {
+  const lines = [...Y_LINES];
+  const status = { status: "busy", statusUpdatedAt: Date.parse("2026-11-27T19:50:00.000Z") };
+  const result = await withFakeServer(lines, status, ({ S, sid }) => {
+    writeFileSync(join(S, "s-1.debug"), [
+      ...Y_LOG,
+      "2026-11-27T19:50:00.000Z [DEBUG] [engine] turn 2 start",
+      "2026-11-27T19:50:01.000Z [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_later permissionDecisionMs=0",
+    ].join("\n") + "\n");
+    return waitForReply(S, "s-1", { mode: "session", sessionId: sid }, DURING, { timeoutMs: 0, fromLine: 0, sid });
+  }, Y_SID);
+  assert.equal(result.reply, "DURING-YIELD");
+  assert.ok(result.after.some((n) => /now waiting on its background work/.test(n)), result.after.join(" | "));
+  assert.equal(afterNotes({ later: [] }, waiting)[0], result.after.find((n) => /now waiting/.test(n)));
+});
+
+test("before a send, a turn waiting in a Yield gets no Esc; an interrupt, or a slash command, still stops it", () => {
+  const st = { activity: { state: "turn", notification: false, agents: 0, yielding: true } };
+  assert.equal(stillRunning(st, { takers: false }), false);
+  assert.equal(stillRunning(st), true);
+  assert.equal(stillRunning(st, { takers: false, slash: true }), true);
+  // A notification turn takes a slash command as before.
+  assert.equal(stillRunning({ activity: { state: "turn", notification: true } }, { takers: false, slash: true }), false);
+});
+
+test("a Yield's owner is kept: another agent's at once, the main conversation's once the call is old enough", () => {
+  const young = new Date(Date.now() - 4000).toISOString();
+  const log = [Y_LOG[0].replace(/^\S+/, new Date(Date.now() - 6000).toISOString()),
+    `${young} [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_young permissionDecisionMs=0`];
+  const { out, cache } = yieldFragment({ log, upTo: "9999", lines: [] });
+  assert.equal(parseYield(out.YIELD).id, "toolu_young");
+  assert.equal(cache, "");
+  // An end line whose details happen to say "start" is no running turn, even with a Yield open after it.
+  const ended = [...Y_LOG.slice(0, 4), "2026-11-27T19:47:00.000Z [DEBUG] [engine] turn 1 end (reason=user start)",
+    "2026-11-27T19:47:01.000Z [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_after permissionDecisionMs=0"];
+  assert.equal(yieldFragment({ log: ended, upTo: "9999" }).out.YIELD.trim(), "");
+  // What the cache says is not looked up again.
+  assert.equal(yieldFragment({ seed: `${MAIN_YIELD} other\n` }).out.YIELD.trim(), "");
+  // The main conversation's own call, written to its transcript at once, stays its own.
+  const written = Y_LINES.slice(0, 4);
+  assert.deepEqual(activityOf(busy, yieldFragment({ lines: written }).out), waiting);
+});
+
+test("list_sessions: a wait in a Yield reads as working in the background, accepting prompts", () => {
+  const text = liveStatusText(busy, null, Date.now(), { state: "turn", notification: false, agents: 1, yielding: true });
+  assert.equal(text, "working in the background: background agents or tasks running, main conversation waiting on them and accepting prompts");
+  assert.match(text, /^working/);
+});
+
+test("a prompt pasted during a Yield is folded into that turn, which answers it", () => {
+  const entries = parseJsonl(fixture("yield.jsonl"));
+  const turn = turnAfter(entries, DURING, { fromPaste: true });
+  assert.deepEqual(turn.outcome, { state: "done", reply: "DURING-YIELD" });
+  assert.equal(turn.startedAt, "2026-11-27T19:48:35.045Z");
+  // Before the paste, nothing had answered it: the wait was still on.
+  assert.deepEqual(turnAfter(entries.slice(0, 3), DURING, { fromPaste: true }).outcome, null);
 });

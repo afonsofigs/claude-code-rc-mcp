@@ -45,7 +45,7 @@ node --env-file=.env server.js
 - **tmux workaround** — `claude --rc` requires a TTY and has no headless mode.
   Each session runs inside a detached `tmux` session named `rc-<id>`.
 - **State on the home volume, not /tmp** - per-session files live in
-  `~/.claude-rc-mcp/<id>.{meta,url,log,prompt,sys,send,pending,tr,debug}` on the dev
+  `~/.claude-rc-mcp/<id>.{meta,url,log,prompt,sys,send,pending,tr,debug,yield}` on the dev
   server (`<state>` below). A container restart wipes /tmp, and the transcripts
   under `~/.claude` survive it, so the pointer to them has to survive too:
   `meta` (mode, dir, name, conversation id, bypass) is what a resume relaunches
@@ -193,7 +193,7 @@ node --env-file=.env server.js
   conversation is idle and would take a prompt looks the same as one mid-turn.
   The debug log tells them apart: the CLI logs every main-conversation turn as
   `[engine] turn <n> start` / `turn <n> end`, including notification turns and
-  one an Esc cuts short before any output (`ENGINE_GREP`, `parseEngine`). The
+  one an Esc cuts short before any output (`ENGINE_RE`, `parseEngine`). The
   CLI rotates the log at 10 MiB into `<id>.debug.1`, so both are read, oldest
   first (`engineLogs`), and both are removed on launch. Without such a line
   the transcript decides: a turn opened after the last `turn_duration` entry is
@@ -215,10 +215,49 @@ node --env-file=.env server.js
   logged once per session (`console.warn`), since that is how a CLI that
   changed them would show. Only the known tags count as from elsewhere
   (`task-notification`, `peer`): an unknown one from a newer CLI is taken for
-  a prompt. The state is `idle` / `waiting` / `turn` (with `notification`) /
-  `background`. `list_sessions` shows `background` as
+  a prompt. The state is `idle` / `waiting` / `turn` (with `notification` or
+  `yielding`) / `background`. `list_sessions` shows `background` as
   `working in the background: … main conversation idle and accepting prompts`:
   it still starts with `working`, which the monitoring routine reads as busy.
+- **A turn waiting in a Yield takes prompts** - Claude Code's `Yield` tool
+  ("wait for your background work") keeps the main conversation's turn open
+  until a background agent or task reports; a prompt that arrives ends the
+  wait (its result: "a message arrived… deal with it… then end your turn"),
+  goes in as a `queued_command` attachment, and normally the same turn
+  answers it (the CLI can also hold it for the end of the turn, which then
+  opens one of its own; the anchor finds it either way). The transcript is no
+  signal of the wait: the main conversation's Yield call is often written
+  only together with its result (a sub-agent's is written at once). The
+  debug log logs every tool call of every agent of the process as `[Stall]
+  tool_dispatch_start tool=<name> toolUseId=<id>` / `tool_dispatch_end`,
+  without saying which agent. So `yieldSection`, only while the engine says a
+  turn is running, takes a Yield of that turn started and not ended and
+  `YIELD_SETTLE_MS` old (a sub-agent's call reaches its file a moment after
+  the log line), and looks up its owner, kept in `<id>.yield` (another
+  agent's at once, the main conversation's once the call is `YIELD_TRUST_MS`
+  old; cleared on launch): another
+  agent's when its `"type":"tool_use","id":"<id>"` is a sidechain entry of the
+  main transcript or is in any other `.jsonl` under the projects folder
+  written since it started, its own `subagents` folder first (agents started
+  before a /clear keep theirs in the old conversation's folder; a transcript
+  that only quotes the id does not match the structural form). The owner
+  lookup is what decides; as a second net, `waitingInYield` wants the end of
+  the main transcript not to contradict it: nothing written since the call
+  started, and no tool call of this turn left without a result but Yields -
+  which only helps when the CLI wrote that call before it ended, not always
+  the case. Left open: the main conversation busy (on the API, or in a tool
+  not written yet) while an agent whose transcript is outside the projects
+  folder waits in a Yield; a prompt then is queued and folded in, and still
+  found. Between two Yields, and for a call under `YIELD_SETTLE_MS`, the turn
+  is Esc'd as in 1.5.0. Two log rotations during one wait lose its start line, and
+  a CLI that stops writing `[Stall]` lines makes it fall back silently to a
+  running turn (Esc before a prompt), as in 1.5.0. Such a turn
+  is a taker (`takesPrompt`, like a notification turn): no Esc before a send,
+  except for a slash command, which nothing shows ending a wait; and
+  `interrupt_session` Esc's it as before. `list_sessions` reads it as
+  `working in the background: background agents or tasks running, main
+  conversation waiting on them and accepting prompts` (the last turn's agent
+  count predates the agents this turn started).
 - **Notifications open turns of their own** - when a background agent (or
   shell) finishes, the CLI injects a user entry with `origin.kind:
   "task-notification"` (`turnOrigin: "task_notification"`) and runs a turn on
@@ -272,9 +311,12 @@ node --env-file=.env server.js
   Background agents survive the Esc. Not for `background` (the main
   conversation is free) nor for a turn a notification or a peer message
   opened: the prompt goes in without an Esc and that turn answers it, where an
-  Esc would cut short the main conversation's work on the agent's result. A
+  Esc would cut short the main conversation's work on the agent's result. Nor
+  for a turn waiting in a Yield: the prompt ends the wait, which an Esc would
+  only cut short, and is normally answered in that turn (a slash command
+  still gets the Esc). A
   notification turn that opens as the interrupted turn ends gets no Esc either
-  (`stillRunning` with `notifications: false`).
+  (`stillRunning` with `takers: false`).
 - **An early Esc hands the prompt back** - an Esc that catches a turn before
   its first output leaves no ending in the transcript and puts the prompt back
   in the input box, where the next paste would be appended to it. So after an
@@ -409,7 +451,9 @@ file left, the trust scenarios, expiry (archived, forgotten, flagged), backgroun
 agents (`background`: a real sub-agent waiting on a shell of its own, next to a
 background shell of the main conversation - a prompt while it runs, an Esc it
 survives, a prompt handed to a notification turn, `get_reply` after one, and
-`interrupt_session` with and without `keep_background_agents`), and
+`interrupt_session` with and without `keep_background_agents`), a real Yield
+(listed as waiting, a prompt during it answered with no Esc, and
+`interrupt_session` on it with and without `keep_background_agents`), and
 closing a legacy Remote Control server (a
 stand-in that runs and logs like one: a real one would leave an unarchived
 session at claude.ai/code on every run). Its sessions are archived at the end;

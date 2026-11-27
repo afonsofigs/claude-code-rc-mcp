@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.1 - 2026-11-27
+
+### Fixed
+
+- A session whose main conversation waits on its background agents in Claude Code's `Yield` tool ("wait for your background work") was read as running a turn: `list_sessions` showed it as `working`, and `send_prompt` pressed Esc, cutting the wait short. That turn takes prompts, as at claude.ai/code: a prompt ends the wait, and normally the same turn answers it.
+  - `list_sessions` shows it as `working in the background: background agents or tasks running, main conversation waiting on them and accepting prompts`, still starting with `working`.
+  - `send_prompt` pastes without an Esc; `get_reply` returns the answer to that prompt, and the agents keep running. A slash command still gets the Esc first, as nothing shows that one ends the wait.
+  - `interrupt_session` stops it as before: the wait with Esc, and the agents too unless `keep_background_agents` is set.
+  - The wait is read from the debug log's `[Stall] tool_dispatch_start` / `tool_dispatch_end` lines, since the main conversation's `Yield` call often reaches the transcript only with its result. A `Yield` of a sub-agent (wherever its transcript is, also in an earlier conversation's folder after a `/clear`), or one that already has its result, changes nothing; nor does one while the main transcript shows a tool of the main conversation still running.
+
 ## 1.5.0 - 2026-11-27
 
 ### Changed

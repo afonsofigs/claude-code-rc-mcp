@@ -1,0 +1,9 @@
+2026-11-27T19:46:19.124Z [DEBUG] [engine] turn 1 start
+2026-11-27T19:46:20.901Z [INFO] [Stall] tool_dispatch_start tool=Agent toolUseId=toolu_017z3XFw9YYYdYfUN1X8AD9D permissionDecisionMs=2
+2026-11-27T19:46:20.914Z [INFO] [Stall] tool_dispatch_end tool=Agent toolUseId=toolu_017z3XFw9YYYdYfUN1X8AD9D outcome=ok durationMs=13
+2026-11-27T19:46:21.915Z [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_01Eu2f5bktAUEvFHxhA9UJUN permissionDecisionMs=0
+2026-11-27T19:46:25.924Z [INFO] [Stall] tool_dispatch_start tool=Bash toolUseId=toolu_01BVQv93JWn3Bxo5vy6nez1d permissionDecisionMs=3
+2026-11-27T19:46:25.947Z [INFO] [Stall] tool_dispatch_end tool=Bash toolUseId=toolu_01BVQv93JWn3Bxo5vy6nez1d outcome=ok durationMs=23
+2026-11-27T19:46:26.648Z [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_014JwzDiSvT3fqLeZkkh3jAg permissionDecisionMs=0
+2026-11-27T19:48:35.047Z [INFO] [Stall] tool_dispatch_end tool=Yield toolUseId=toolu_01Eu2f5bktAUEvFHxhA9UJUN outcome=ok durationMs=133132
+2026-11-27T19:48:36.838Z [DEBUG] [engine] turn 1 end (turns=3 usage in=3132 out=1137 cost=$0.0214 api=13214ms stop=end_turn resultLen=12)

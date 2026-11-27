@@ -44,7 +44,7 @@ const SESSION_RETENTION_DAYS = parseFloat(process.env.SESSION_RETENTION_DAYS || 
 // Where the per-session records live on the dev server (default ~/.claude-rc-mcp). A second
 // instance - a test one - needs its own, or it would manage the first one's sessions.
 const REMOTE_STATE_DIR = process.env.REMOTE_STATE_DIR || "";
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 
 // Run as the server, or imported by the tests for its pure functions - which
 // must not exit on missing configuration nor open a port.
@@ -520,18 +520,103 @@ const isIdle = (live) => live?.status === "idle" || live?.status === "shell";
  * reads: the last turn line of the debug log, the last turn-opening and
  * turn-closing entries of the transcript (found by grep, so a long turn does
  * not hide them), and - only when the debug log has no turn line - the end of
- * the transcript. The conversation is the one the status file names, else the
- * one in <id>.meta.
+ * the transcript. While the log says a turn is running, also the Yield calls
+ * the main conversation may be waiting in (see yieldSection). The conversation
+ * is the one the status file names, else the one in <id>.meta.
  */
 const activitySections = (S, id, section) =>
   `SID=$( { [ -n "$P" ] && cat ${CLAUDE_DIR}/sessions/"\${P%% *}".json; cat ${S}/${id}.meta; } 2>/dev/null | ` +
   `grep -o '"sessionId": *"[0-9a-f-]\\{36\\}"' | head -n 1 | grep -o '[0-9a-f-]\\{36\\}'); ` +
   `TR=; if [ -n "$SID" ]; then ${transcriptLookup(S, id)} fi; ` +
-  section("ENGINE") + `${ENGINE_GREP} ${engineLogs(S, id)} 2>/dev/null | tail -n 1; ` +
+  engineLines(S, id) +
+  section("ENGINE") + `printf '%s\\n' "$E"; ` +
   section("STARTS") + `[ -n "$TR" ] && grep -a '"turnOrigin":"' "$TR" | tail -n 5; ` +
   section("DURATIONS") + `[ -n "$TR" ] && grep -a '"subtype":"turn_duration"' "$TR" | tail -n 5; ` +
-  section("TAIL") + `[ -n "$TR" ] && ! ${ENGINE_GREP} -q ${engineLogs(S, id)} 2>/dev/null && ` +
-  `tail -n 200 "$TR" | grep -av '^{"type":"api-request' | tail -n 60; true; `;
+  section("TAIL") + `[ -n "$TR" ] && [ -z "$E" ] && ` +
+  `tail -n 200 "$TR" | grep -av '^{"type":"api-request' | tail -n 60; true; ` +
+  yieldSection(S, id, section);
+
+/**
+ * Claude Code's Yield tool ("wait for your background work") keeps the turn
+ * open, and the status busy, until a background agent or task reports - yet
+ * the main conversation is free: a prompt that arrives ends the wait, and
+ * normally the same turn answers it. The transcript is no signal of such a
+ * wait: the main conversation's Yield call is often written there only
+ * together with its result. The debug log is: every tool call is logged as
+ * `[Stall] tool_dispatch_start tool=<name> toolUseId=<id>` and
+ * `tool_dispatch_end` (outcome ok, aborted or error), from every agent of the
+ * process alike, without saying which.
+ *
+ * So a Yield of the running turn, started and not ended, is a candidate once
+ * YIELD_SETTLE_MS old. It belongs to another agent when its call is written
+ * as an agent's: a sidechain entry of the main transcript, or a `tool_use` in
+ * any other transcript written to since it started - sub-agents write their
+ * calls as they make them, wherever they keep them (another conversation's
+ * folder after a /clear, say), its own conversation's sub-agents looked at
+ * first. Only the structural `"type":"tool_use","id":` form counts, so a
+ * transcript that merely quotes the id does not. The owner is kept in
+ * <id>.yield: another agent's at once, the main conversation's once the call
+ * is YIELD_TRUST_MS old. For a candidate that is the main conversation's, the
+ * end of the main transcript comes along, which waitingInYield checks it
+ * against. Read only while the log says a turn is
+ * running, and only with a transcript; each line is "<start time> <id>".
+ */
+const YIELD_RE = `^[0-9TZ:.-]+ \\[[A-Z]+\\] \\[Stall\\] tool_dispatch_(start|end) tool=Yield toolUseId=[A-Za-z0-9_]+( |$)`;
+const YIELD_SETTLE_MS = 2000;
+const YIELD_TRUST_MS = 30000;
+
+/** Sets $G to the debug logs' turn and Yield lines, in one pass, and $E to the last turn line. */
+const engineLines = (S, id) =>
+  `G=$(grep -ahE '(${ENGINE_RE})|(${YIELD_RE})' ${engineLogs(S, id)} 2>/dev/null); ` +
+  `E=$(printf '%s\\n' "$G" | grep -aE '${ENGINE_RE}' | tail -n 1); `;
+
+const yieldSection = (S, id, section) =>
+  `Y=; printf '%s\\n' "$E" | grep -qE '\\] turn [0-9]+ start( |$)' && [ -n "$TR" ] && Y=$(NOW=$(date -u +%s%3N); ` +
+  `case "$NOW" in ''|*[!0-9]*) exit 0;; esac; ` +
+  `printf '%s\\n' "$G" | grep -a 'tool_dispatch_' | ` +
+  `awk -v t="\${E%% *}" '{ u = ""; for (i = 1; i <= NF; i++) if ($i ~ /^toolUseId=/) u = substr($i, 11); ` +
+  `if ($4 == "tool_dispatch_start") s[u] = $1; else delete s[u] } END { for (u in s) if (s[u] >= t) print s[u], u }' | ` +
+  `while read -r at yid; do A=$(date -u -d "$at" +%s%3N 2>/dev/null); case "$A" in ''|*[!0-9]*) continue;; esac; ` +
+  `[ $((NOW - A)) -ge ${YIELD_SETTLE_MS} ] || continue; ` +
+  `O=$(grep -s "^$yid " ${S}/${id}.yield | head -n 1 | cut -d' ' -f2); ` +
+  `if [ -z "$O" ]; then U="\\"type\\":\\"tool_use\\",\\"id\\":\\"$yid\\""; O=main; ` +
+  `grep -aF "$U" "$TR" 2>/dev/null | grep -q '"isSidechain":true' && O=other; ` +
+  `[ "$O" = main ] && grep -rlF "$U" "\${TR%.jsonl}/subagents" 2>/dev/null | grep -q . && O=other; ` +
+  `[ "$O" = main ] && find ${CLAUDE_PROJECTS_DIR} -name '*.jsonl' -newermt "@$((A / 1000 - 5))" ! -path "$TR" ` +
+  `-exec grep -lF "$U" {} + 2>/dev/null | grep -q . && O=other; ` +
+  // Another agent's is a fact for good; the main conversation's only once the call is old enough that any agent's transcript would show it.
+  `{ [ "$O" = other ] || [ $((NOW - A)) -ge ${YIELD_TRUST_MS} ]; } && echo "$yid $O" >> ${S}/${id}.yield; fi; ` +
+  `[ "$O" = main ] && echo "$at $yid"; done); ` +
+  section("YIELD") + `[ -n "$Y" ] && printf '%s\\n' "$Y"; ` +
+  section("YTAIL") + `[ -n "$Y" ] && tail -n 400 "$TR" | ` +
+  `grep -av '^{"type":"\\(api-request\\|data-flow-records\\|queue-operation\\|progress\\)' | tail -n 150 | head -c ${MAX_READ_BYTES}; ` +
+  `true; `;
+
+/** The newest Yield yieldSection names as the main conversation's: { at, id }, or null. */
+function parseYield(text) {
+  const waits = (text || "").split("\n")
+    .map((l) => l.trim().match(/^(\d{4}-\d\d-\d\dT[\d:.]+Z) ([A-Za-z0-9_]+)$/))
+    .filter(Boolean)
+    .map((m) => ({ at: m[1], id: m[2] }));
+  return waits.sort((a, b) => (a.at < b.at ? 1 : -1))[0] || null;
+}
+
+/**
+ * Whether the end of the main transcript (`entries`) leaves standing that the
+ * main conversation waits in `yielding`: since the turn started, nothing was
+ * written after the call began, and every tool call left without a result is
+ * a Yield - a foreground tool still running means the conversation is busy,
+ * whatever agent the Yield is really from. A second net behind the owner
+ * lookup: the CLI does not always write a call before it ends.
+ */
+function waitingInYield(yielding, engine, entries = []) {
+  if (!yielding || !engine?.running || yielding.at < engine.at) return false;
+  const mine = entries.filter((e) => e && !e.isSidechain && (e.type === "user" || e.type === "assistant") && e.timestamp >= engine.at);
+  if (mine.some((e) => e.timestamp > yielding.at)) return false;
+  const blocks = (e) => (Array.isArray(e.message?.content) ? e.message.content : []);
+  const answered = new Set(mine.flatMap((e) => blocks(e).filter((b) => b.type === "tool_result").map((b) => b.tool_use_id)));
+  return mine.every((e) => blocks(e).every((b) => b.type !== "tool_use" || answered.has(b.id) || b.name === "Yield"));
+}
 
 const activityOf = (live, out) =>
   mainActivity({
@@ -540,6 +625,8 @@ const activityOf = (live, out) =>
     starts: parseJsonl(out.STARTS || ""),
     durations: parseJsonl(out.DURATIONS || ""),
     tail: parseJsonl(out.TAIL || ""),
+    yielding: parseYield(out.YIELD),
+    yieldTail: parseJsonl(out.YTAIL || ""),
   });
 
 /**
@@ -573,22 +660,26 @@ async function lastConversation(id) {
  * Esc opens the rewind menu, so it only goes out if the first plainly did not
  * take (a dialog on top of a running turn closes one layer per press).
  *
- * A turn a notification opened only counts with `notifications`: before a
- * send, one that opens as the interrupted turn ends is left to take the
- * prompt, which is what send_prompt does with such a turn anyway.
+ * A turn that takes a prompt in and answers it - one a notification opened,
+ * or one waiting in a Yield call (for a prompt, not a `slash` command) - only
+ * counts with `takers`: before a send,
+ * one that opens as the interrupted turn ends is left to take the prompt,
+ * which is what send_prompt does with such a turn anyway.
  *
  * An Esc that catches a turn before its first output hands the prompt back to
  * the input box, where the next paste would be appended to it, so that prompt
  * is erased afterwards (clearRestoredDraft).
  */
-const stillRunning = (state, { notifications = true } = {}) =>
+const takesPrompt = (activity, { slash = false } = {}) =>
+  activity?.state === "turn" && Boolean(activity.notification || (activity.yielding && !slash));
+const stillRunning = (state, { takers = true, slash = false } = {}) =>
   state.activity?.state === "waiting" ||
-  (state.activity?.state === "turn" && (notifications || !state.activity.notification));
+  (state.activity?.state === "turn" && (takers || !takesPrompt(state.activity, { slash })));
 
-async function interruptTurn(S, id, state, { notifications = true } = {}) {
+async function interruptTurn(S, id, state, { takers = true, slash = false } = {}) {
   const deadline = Date.now() + 15000;
   let pressedAt = 0;
-  while (stillRunning(state, { notifications })) {
+  while (stillRunning(state, { takers, slash })) {
     if (Date.now() >= deadline) return { done: false, state };
     // A turn the debug log does not show may be over already (one an Esc cut
     // short reads as running then): one press, and no second one, which on an
@@ -603,7 +694,7 @@ async function interruptTurn(S, id, state, { notifications = true } = {}) {
     state = await readState(S, id);
   }
   if (pressedAt) await clearRestoredDraft(S, id);
-  return { done: true, state, assumed: stillRunning(state, { notifications }) };
+  return { done: true, state, assumed: stillRunning(state, { takers, slash }) };
 }
 
 /**
@@ -871,7 +962,7 @@ async function launchConversation(S, id, meta, { task = "", resume = false, trus
     remoteWrite(file("meta"), JSON.stringify(record)),
     remoteWrite(file("sys"), SESSION_SYSTEM_PROMPT),
     `: > ${file("log")}`,
-    `rm -f ${file("debug")} ${file("debug")}.1`,
+    `rm -f ${file("debug")} ${file("debug")}.1 ${file("yield")}`,
   ];
   let args = `${resume ? " --resume" : " --session-id"} ${sid} --append-system-prompt "$(cat ${file("sys")})"`;
   if (task) {
@@ -1289,7 +1380,7 @@ function turnAfter(entries, sinceIso, { fromPaste = false } = {}) {
  * output, is logged as `[engine] turn <n> start` and `turn <n> end`. Only whole
  * lines in the log's own format count.
  */
-const ENGINE_GREP = `grep -ahE '^[0-9TZ:.-]+ \\[DEBUG\\] \\[engine\\] turn [0-9]+ (start|end)( |$)'`;
+const ENGINE_RE = `^[0-9TZ:.-]+ \\[DEBUG\\] \\[engine\\] turn [0-9]+ (start|end)( |$)`;
 
 /**
  * The debug log and the part the CLI rotated out of it at 10 MiB, oldest
@@ -1322,6 +1413,8 @@ const pendingAgents = (durations) => {
  *   waiting     a question, approval prompt or dialog is open
  *   turn        a main-conversation turn is running; `notification` when a
  *               background agent's notification or message opened it;
+ *               `yielding` when the turn is waiting in a Yield call for its
+ *               background work, and so takes a prompt (see yieldSection);
  *               `inferred` when the debug log did not say so outright
  *   background  busy only because of background work: the main conversation
  *               is free and takes a prompt as it would when idle
@@ -1342,9 +1435,11 @@ const pendingAgents = (durations) => {
  * short before any output reads as running, which is why interruptTurn
  * presses only once on an `inferred` turn. `starts` are turn-opening entries
  * and `durations` turn-closing ones, in order; `tail` the end of the
- * transcript, only needed for those older CLIs.
+ * transcript, only needed for those older CLIs. `yielding` is the Yield call
+ * the debug log shows the main conversation waiting in (parseYield), and
+ * `yieldTail` the end of the main transcript it is checked against.
  */
-function mainActivity({ live, engine, starts = [], durations = [], tail = [] }) {
+function mainActivity({ live, engine, starts = [], durations = [], tail = [], yielding = null, yieldTail = [] }) {
   if (!live) return null;
   const agents = pendingAgents(durations);
   if (live.status === "waiting") return { state: "waiting", agents };
@@ -1371,7 +1466,10 @@ function mainActivity({ live, engine, starts = [], durations = [], tail = [] }) 
     running = !last || outcomeOf(last) === null;
     notification = running && Boolean(last) && !isHuman(last[0]);
   }
-  if (running) return { state: "turn", notification, agents, ...(!engine && { inferred: true }) };
+  if (running) {
+    const waits = waitingInYield(yielding, engine, yieldTail);
+    return { state: "turn", notification, agents, ...(waits && { yielding: true }), ...(!engine && { inferred: true }) };
+  }
   if (engine || agents > 0) return { state: "background", agents };
   return { state: "turn", notification: false, agents, inferred: true };
 }
@@ -1814,9 +1912,10 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
     const { out } = await sshSections((section) =>
       section("ALIVE") + `tmux has-session -t rc-${id} 2>/dev/null && echo yes; ` +
       liveSections(id, section) +
-      section("ENGINE") + `${ENGINE_GREP} ${engineLogs(S, id)} 2>/dev/null | tail -n 1; ` +
+      engineLines(S, id) +
+      section("ENGINE") + `printf '%s\\n' "$E"; ` +
       section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; ` +
-      `SID=${sid}; ` + transcriptLookup(S, id) +
+      `SID=${sid}; ` + transcriptLookup(S, id) + yieldSection(S, id, section) +
       `END=0; [ -n "$TR" ] && END=$(wc -l < "$TR" 2>/dev/null || echo 0); ${startExpr}; ` +
       `STOP=$END; [ $((END - START)) -gt ${MAX_READ_LINES} ] && STOP=$((START + ${MAX_READ_LINES})); ` +
       section("FROM") + `echo "$START $STOP $END"; ` +
@@ -1851,7 +1950,7 @@ async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null,
     // Ending first: a session can finish its turn and exit in the same tick.
     const turn = turnAfter(entries, sinceIso, { fromPaste });
     const engine = parseEngine(out.ENGINE);
-    const activity = mainActivity({ live, engine, starts: entries, durations: entries, tail: entries });
+    const activity = mainActivity({ live, engine, starts: entries, durations: entries, tail: entries, yielding: parseYield(out.YIELD), yieldTail: parseJsonl(out.YTAIL || "") });
     if (turn.outcome) return { ...turn.outcome, pane, after: afterNotes(turn, activity) };
     // Nothing else is judged until the read has caught up with the file: the
     // turn's ending may be on a page not read yet. A backlog too long to read
@@ -1942,6 +2041,8 @@ function afterNotes(turn, activity) {
       `${what[0].toUpperCase()}${what.slice(1)} still running in this session. Each one that finishes ` +
       `opens a new turn there with its result, which is not part of this answer.`
     );
+  } else if (activity?.yielding) {
+    notes.push("The main conversation is now waiting on its background work; a new prompt ends the wait, and is normally answered in that turn.");
   } else if (activity?.state === "turn" && activity.notification) {
     notes.push("A turn opened by a background agent's notification is running in this session now.");
   }
@@ -2044,6 +2145,10 @@ function liveStatusText(live, dialog, now = Date.now(), activity = null) {
   if (live.status === "busy" && activity?.state === "background") {
     return `working in the background: ${agentsText(activity.agents)} running, main conversation idle and accepting prompts`;
   }
+  // The count the last turn closed on predates the agents this turn started.
+  if (live.status === "busy" && activity?.yielding) {
+    return `working in the background: ${agentsText(0)} running, main conversation waiting on them and accepting prompts`;
+  }
   if (live.status === "busy") return "working";
   if (live.status === "waiting") return `waiting for input (${live.waitingFor || "dialog open"})${since}`;
   if (live.status === "shell") return `idle, background shell running${since}`;
@@ -2098,9 +2203,11 @@ Usage guidance:
   not count: while only they run, the main conversation takes the prompt
   straight away and they keep running, and a turn one of their notifications
   opened gets no Esc either: the prompt is answered in that turn or in one of
-  its own right after. \`list_sessions\` shows such a
-  session as "working in the background: … main conversation idle and
-  accepting prompts". \`get_reply\` returns the answer to the prompt that was
+  its own right after. Nor does a turn in which the main conversation waits on
+  them (Claude Code's Yield tool): the prompt ends the wait and is normally
+  answered in that turn (a slash command still gets the Esc). \`list_sessions\` shows such a session as "working in the
+  background: … main conversation idle and accepting prompts" (or "… waiting
+  on them and accepting prompts"). \`get_reply\` returns the answer to the prompt that was
   sent, and notes the background agents still running and what the turns their
   notifications opened afterwards said.
 - To stop without sending anything, use \`interrupt_session\`: it stops the
@@ -2217,7 +2324,8 @@ function createMcpServer() {
       "Use when the user wants to keep working in a session they (or you) already started — 'ask that session to also update the README', 'tell my remote session to run the tests', 'follow up on X' — instead of spinning up a new one. " +
       "The prompt is typed into the live conversation, so the session keeps all of its context and the exchange stays visible at claude.ai/code. " +
       "If the session is not running (e.g. the dev server restarted) it is resumed first; if its main conversation is still running a turn the user started, that turn is interrupted first (like pressing Esc) - one turn at a time. " +
-      "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened gets no Esc, and the prompt is answered there or in a turn of its own right after. " +
+      "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened gets no Esc, and the prompt is answered there or in a turn of its own right after; " +
+      "neither does a turn waiting on them (Claude Code's Yield): the prompt ends the wait, and is normally answered in that turn (a slash command still gets the Esc). " +
       "Long turns do not block: if the answer is not ready within `wait_seconds`, the call returns and `get_reply` collects it afterwards. " +
       "Works on every session `start_session` opens (only a legacy Remote Control server cannot take prompts). Use `list_sessions` to find the id.",
     {
@@ -2260,17 +2368,27 @@ function createMcpServer() {
         // a prompt while they work. A turn one of their notifications (or
         // messages) opened takes the prompt in and answers it, so it gets no
         // Esc, which would cut short the main conversation's work on the result.
+        // Neither does a turn waiting in a Yield call for its background work:
+        // the prompt ends the wait, and normally that turn answers it.
+        // A slash command is not known to end a Yield's wait, so that turn is Esc'd for one.
         const activity = state.activity;
-        if (stillRunning(state, { notifications: false })) {
-          const r = await interruptTurn(S, id, state, { notifications: false });
+        const slash = text.startsWith("/");
+        if (stillRunning(state, { takers: false, slash })) {
+          const r = await interruptTurn(S, id, state, { takers: false, slash });
           if (!r.done) {
             return fail(`Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(r.state.pane)}`);
           }
           notes.push(`the ${activity.state === "waiting" ? "open dialog was dismissed" : "turn that was still running was interrupted"} first`);
           const after = r.state.activity;
           if (r.assumed) notes.push("the session still read busy after one Esc, so the prompt was sent anyway; a turn still running takes it in");
+          else if (after?.yielding) notes.push("the main conversation then read as waiting on its background work, so the prompt went in with no further Esc");
           else if (after?.state === "turn") notes.push("a turn a background agent's notification opened right after took the prompt in, and its answer is the reply");
           else if (after?.state === "background") notes.push(`${agentsText(after.agents)} kept running`);
+        } else if (activity?.yielding) {
+          notes.push(
+            "the main conversation was waiting on its background work (Yield), so the prompt went straight in, with no Esc, " +
+            "to end the wait; it is normally answered in that turn, and the background work keeps running"
+          );
         } else if (activity?.state === "turn") {
           notes.push("a turn opened by a background agent's notification was running, so the prompt was handed to it, and its answer is the reply");
         } else if (activity?.state === "background") {
@@ -2426,7 +2544,7 @@ function createMcpServer() {
           done.push(
             a.state === "waiting"
               ? `dismissed what it was waiting for (${state.live.waitingFor || "dialog open"}), with Esc`
-              : `stopped the turn the main conversation was running${a.notification ? " (one a background agent's notification opened)" : ""}, with Esc`
+              : `stopped the turn the main conversation was running${a.yielding ? " (it was waiting on its background work)" : a.notification ? " (one a background agent's notification opened)" : ""}, with Esc`
           );
         }
         const background = current.activity?.state === "background";
@@ -2530,7 +2648,7 @@ function createMcpServer() {
   server.tool(
     "list_sessions",
     "List the Claude Code sessions on the remote server: the running ones, with their URL, mode and whether they are working, idle or waiting for input (and since when), " +
-      "and whether one that is working is only working in the background - background agents running while its main conversation is idle and accepts prompts - " +
+      "and whether one that is working is only working in the background - background agents running while its main conversation is idle, or waiting on them, and accepts prompts - " +
       "and the conversational ones that are no longer running (disconnected, or after a dev server restart), which `send_prompt` / `get_reply` / `resume_session` pick up again. " +
       "`conversational` sessions are the ones `send_prompt` / `get_reply` can talk to. " +
       "Use when the user asks 'what sessions are running', 'do I have a session for X', before `start_session` to avoid duplicates, " +
@@ -2895,5 +3013,5 @@ export {
   expiryAction, flagReason, ago, liveStatusText,
   parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
   stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
-  waitForReply, setExecForTests,
+  waitForReply, setExecForTests, parseYield, waitingInYield,
 };

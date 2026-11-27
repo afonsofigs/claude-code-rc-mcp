@@ -365,7 +365,8 @@ const scenarios = {
     check(/"content":"Reply with exactly: AFTER-ESC"/.test(sent), "the prompt went in alone, not appended to one the Esc handed back");
     check(Boolean(agentShell()), "the agent survived the Esc");
 
-    // 3. A prompt pasted as a notification turn opens is answered by that turn.
+    // 3. A prompt pasted as a notification turn opens is answered by that turn. The model is told not to
+    //    wait in a Yield: there the notification would land inside the launching turn, with no turn of its own.
     let raced = false;
     for (let attempt = 0; attempt < 2 && !raced; attempt++) {
       const from = lines();
@@ -373,7 +374,7 @@ const scenarios = {
         id: s.id, wait_seconds: 120,
         prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"quick\", " +
           "prompt \"Answer with the single word QUICK.\" When its notification arrives, run the Bash command `ls` three times, " +
-          "one call per message, before you reply. Now reply with exactly: LAUNCHED2",
+          "one call per message, before you reply. Do not call the Yield tool. Now reply with exactly: LAUNCHED2",
       });
       for (let i = 0; i < 300; i++) {
         if (sh(`tail -n +${from + 1} "${tr()}" | grep -c '"turnOrigin":"task_notification"'`) !== "0") break;
@@ -389,7 +390,7 @@ const scenarios = {
     r = await call("send_prompt", {
       id: s.id, wait_seconds: 120,
       prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"quick2\", " +
-        "prompt \"Answer with the single word QUICK2.\" Then reply with exactly: LAUNCHED3",
+        "prompt \"Answer with the single word QUICK2.\" Do not call the Yield tool. Then reply with exactly: LAUNCHED3",
     });
     for (let i = 0; i < 60; i++) {
       await sleep(2000);
@@ -429,6 +430,114 @@ const scenarios = {
     } finally {
       if (recordExists(s.id)) await call("stop_session", { id: s.id });
       sh(`pkill -f -x 'sleep 917'; pkill -f -x 'sleep 1213'`);
+    }
+  },
+
+  // The main conversation waiting in a Yield for its background agent: listed as working in
+  // the background and accepting prompts; a prompt goes in with no Esc, ends the wait and is
+  // answered in that turn while the agent keeps running. A sub-agent's own Yield changes
+  // nothing. interrupt_session still stops the wait, with or without the agents.
+  async yieldWait() {
+    const s = await startInteractive("e2e-yield");
+    if (!s.id) return;
+    const tr = () => transcriptOf(s.id);
+    const agentShell = () => sh(`pgrep -f -x 'sleep 919'`);
+    const yielderShell = () => sh(`pgrep -f -x 'sleep 921'`);
+    // A Yield the debug log shows still open, made by a sub-agent (its call is in a sub-agent's transcript).
+    const subAgentWaits = () => {
+      const open = new Map();
+      for (const line of sh(`grep -a 'tool_dispatch_.* tool=Yield ' ${STATE}/${s.id}.debug`).split("\n")) {
+        const m = line.match(/tool_dispatch_(start|end) tool=Yield toolUseId=(\w+)/);
+        if (m && m[1] === "start") open.set(m[2], true);
+        else if (m) open.delete(m[2]);
+      }
+      const agents = tr().replace(/\.jsonl$/, "/subagents");
+      return [...open.keys()].some((u) => sh(`grep -rlF '"type":"tool_use","id":"${u}"' "${agents}" 2>/dev/null`) !== "");
+    };
+    const listed = async () => (await call("list_sessions")).text.split("\n").find((l) => l.includes(s.id)) || "";
+    const WAITING = /working in the background: background agents or tasks running, main conversation waiting on them and accepting prompts/;
+    const YIELD = "Call the Yield tool now to wait for your background agent, and do not reply before it returns.";
+    // A wait shows in list_sessions within a minute, or the model did not call Yield.
+    const waitsInYield = async () => {
+      for (let i = 0; i < 30; i++) {
+        await sleep(2000);
+        if (WAITING.test(await listed())) return true;
+      }
+      return false;
+    };
+
+    try {
+    // Launch and wait are two prompts: asked for both at once, the model does not always wait.
+    let r = await call("send_prompt", {
+      id: s.id, wait_seconds: 120,
+      prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"sleeper\", " +
+        "prompt \"Run the Bash command `sleep 919` and then answer with the single word DONE.\" Then reply with exactly: LAUNCHED",
+    });
+    check(/LAUNCHED/.test(r.text), "a background agent is launched");
+    r = await call("send_prompt", { id: s.id, prompt: YIELD, wait_seconds: 0 });
+    check(await waitsInYield(), "list_sessions: waiting in a Yield reads as working in the background, accepting prompts");
+    check(Boolean(agentShell()), "the agent's shell runs");
+
+    // 1. A prompt during the wait: no Esc, the wait ends, the same turn answers it, and get_reply returns that.
+    const from = Number(sh(`wc -l < "${tr()}"`)) || 0;
+    r = await call("send_prompt", { id: s.id, prompt: "Reply with exactly: DURING-YIELD", wait_seconds: 0 });
+    check(!r.isError && /waiting on its background work \(Yield\)/.test(r.text) && !/interrupted/.test(r.text),
+      "send_prompt goes straight in during the wait, with no Esc");
+    r = await call("get_reply", { id: s.id, wait_seconds: 120 });
+    check(!r.isError && /Reply from session "[^"]+":\n\nDURING-YIELD\s*(\n|$)/.test(r.text), "get_reply returns the answer to it");
+    const since = sh(`tail -n +${from + 1} "${tr()}"`);
+    check(/a message arrived/.test(since) && /"type":"queued_command","prompt":"Reply with exactly: DURING-YIELD"/.test(since) &&
+      !/\[Request interrupted by user/.test(since), "the wait ended on the message, with no Esc");
+    check(Boolean(agentShell()), "the agent kept running");
+
+    // 1b. Only a sub-agent waits in a Yield while the main conversation runs a foreground tool:
+    //     an ordinary running turn, listed as working and Esc'd before a prompt.
+    r = await call("send_prompt", {
+      id: s.id, wait_seconds: 120,
+      prompt: "Use the Agent tool once with run_in_background true, subagent_type general-purpose, description \"yielder\", " +
+        "prompt \"Use the Bash tool with run_in_background true to run `sleep 921`, then call the Yield tool to wait for it, " +
+        "then answer with the single word DONE.\" Then reply with exactly: LAUNCHED2",
+    });
+    let subWaits = false;
+    for (let i = 0; i < 30 && !subWaits; i++) {
+      await sleep(2000);
+      subWaits = subAgentWaits();
+    }
+    check(/LAUNCHED2/.test(r.text) && subWaits, "a sub-agent waits in a Yield of its own");
+    r = await call("send_prompt", { id: s.id, prompt: LONG_TURN, wait_seconds: 0 });
+    await sleep(8000);
+    const line = await listed();
+    check(/· working\s*$/.test(line), `with the main conversation in a foreground tool, list_sessions says just working (${line.trim()})`);
+    r = await call("send_prompt", { id: s.id, prompt: "Reply with exactly: AFTER-LONG", wait_seconds: 120 });
+    check(/AFTER-LONG/.test(r.text) && /turn that was still running was interrupted/.test(r.text) && !/waiting on its background work/.test(r.text),
+      "send_prompt interrupts that turn first, as before");
+    check(Boolean(yielderShell()) && Boolean(agentShell()), "both agents kept running");
+
+    // 2. interrupt_session keeping the agents: the wait is stopped with Esc, the agent is not.
+    r = await call("send_prompt", { id: s.id, prompt: YIELD, wait_seconds: 0 });
+    check(await waitsInYield(), "waiting in a Yield again");
+    r = await call("interrupt_session", { id: s.id, keep_background_agents: true });
+    check(!r.isError && /stopped the turn the main conversation was running \(it was waiting on its background work\), with Esc/.test(r.text) &&
+      /kept running/.test(r.text) && Boolean(agentShell()), "interrupt_session with keep_background_agents stops only the wait");
+
+    // 3. interrupt_session by default: the wait and the agent.
+    r = await call("send_prompt", { id: s.id, prompt: YIELD, wait_seconds: 0 });
+    check(await waitsInYield(), "waiting in a Yield once more");
+    r = await call("interrupt_session", { id: s.id });
+    check(!r.isError && /\(it was waiting on its background work\), with Esc/.test(r.text) && /stopped (\d+ background agents?|background agents or tasks)/.test(r.text),
+      "interrupt_session stops the wait and the agent");
+    await sleep(2000);
+    check(!agentShell() && !yielderShell(), "the agents' shells are gone");
+
+    const pid = panePid(s.id);
+    r = await call("stop_session", { id: s.id });
+    check(!r.isError && /archive=200/.test(r.text), "stop_session archives it");
+    await sleep(2000);
+    checkGone(s.id, pid);
+    check(!recordExists(s.id) && filesLeft(s.id) === "", "the record is removed, with every file of it");
+    } finally {
+      if (recordExists(s.id)) await call("stop_session", { id: s.id });
+      sh(`pkill -f -x 'sleep 919'; pkill -f -x 'sleep 921'`);
     }
   },
 
