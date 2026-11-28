@@ -102,9 +102,12 @@ function fakeServer(lines, status, { pending = `${P_SENT} b0 ${P_SID}`, sent = [
     // Every command of the system's own directories but mawk and awk, and an awk that is mawk under another name.
     const links = join(HROOT, "links");
     mkdirSync(links);
+    // A name already linked is skipped by name: with /bin a link to /usr/bin, a dangling link would read as missing.
+    const linked = new Set(["mawk", "awk"]);
     for (const dir of ["/usr/bin", "/bin"]) {
       for (const name of readdirSync(dir)) {
-        if (!["mawk", "awk"].includes(name) && !existsSync(join(links, name))) symlinkSync(join(dir, name), join(links, name));
+        if (!linked.has(name)) symlinkSync(join(dir, name), join(links, name));
+        linked.add(name);
       }
     }
     writeFileSync(join(H.bin, "awk"), `#!/bin/sh\necho run >> "${join(HROOT, "awk.log")}"\nexec ${realpathSync("/usr/bin/awk")} "$@"\n`, { mode: 0o755 });
