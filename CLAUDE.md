@@ -45,7 +45,7 @@ node --env-file=.env server.js
 - **tmux workaround** — `claude --rc` requires a TTY and has no headless mode.
   Each session runs inside a detached `tmux` session named `rc-<id>`.
 - **State on the home volume, not /tmp** - per-session files live in
-  `~/.claude-rc-mcp/<id>.{meta,url,log,prompt,sys,send,pending,tr,debug,yield}` on the dev
+  `~/.claude-rc-mcp/<id>.{meta,url,log,prompt,sys,send,pending,sent,tr,debug,yield}` on the dev
   server (`<state>` below). A container restart wipes /tmp, and the transcripts
   under `~/.claude` survive it, so the pointer to them has to survive too:
   `meta` (mode, dir, name, conversation id, bypass) is what a resume relaunches
@@ -178,15 +178,29 @@ node --env-file=.env server.js
   the "Continue from where you left off." a resume injects) and the synthetic
   "No response requested." after it are not part of a turn; synthetic API errors
   are, since they are how a failed turn ends.
-- **Idle without an ending means cut short** - the status file is read before
-  the transcript on each poll, and the CLI writes a turn's last entry before it
-  flips to idle. So idle, a status change after the turn started, and no ending
-  in the transcript is a turn that was cut off (typically by the restart a resume
-  recovers from), reported as such instead of "still working" forever. With
-  background agents the status stays `busy` throughout, so the debug log's
-  `turn <n> end` after the turn started says the same, believed only on a
-  second poll (the log line can precede the turn's last transcript entry by a
-  moment); so does a later input that opened another turn.
+- **A compaction summary is no prompt** - when a turn compacts itself, Claude
+  Code writes a `compact_boundary` system entry and then a user entry with the
+  summary (`isCompactSummary: true`), tagged `turnOrigin: "human"` and stamped
+  with the time of the prompt it summarises (`test/fixtures/compact-summary.jsonl`).
+  It opens no turn, so it is left out wherever a prompt or a turn opening is
+  found: `mainChain` and `isInput` in Node, and on the dev server
+  `latestPrompt`, `LINE_AWK`'s inputs and the `STARTS` read back
+  (`lastMatches` with `without`). Taken for the latest prompt, it left a
+  session started with a prompt "still working" for good once its turn
+  compacted itself.
+- **Idle without an ending means cut short** - idle, a status change after the
+  turn started, and no ending in the transcript is a turn that was cut off
+  (typically by the restart a resume recovers from), reported as such instead
+  of "still working" forever. The CLI can flip its status to idle a moment
+  before the turn's last line can be read from the transcript, so this is
+  believed only on a second poll that sees the same status change: 3 s after
+  the first, or 1.5 s when the first came after the wait ended, whatever time
+  the wait has left (only the call's budget limits that delay, since a poll a
+  few milliseconds later would close no race). With background agents the
+  status stays `busy` throughout, so the debug log's `turn <n> end` after the
+  turn started says the same, also believed only on a second poll (the log
+  line can precede the turn's last transcript entry by a moment); so does a
+  later input that opened another turn.
 - **`busy` covers background agents too** - the status file says `busy` while
   the main conversation runs a turn *and* while any background agent (local or
   remote agent, teammate, workflow) is unfinished, so a session whose main
@@ -283,19 +297,188 @@ node --env-file=.env server.js
   notes `get_reply` adds (`afterNotes`: background agents still running, the
   last notification turn, later prompts). No such entry means the prompt has not
   been picked up yet, not that there is nothing to report. `<id>.pending` holds
-  the mark, the transcript's line count before the paste and the conversation
-  id, so `get_reply` reads from where the turn started. A read that starts
-  there (`fromPaste`) takes "no prompt in view" at face value: a notification
-  turn can end in it before the queued prompt comes out. Each read is a page
-  of at most `MAX_READ_LINES` / `MAX_READ_BYTES` (`readPage`), its lines
-  numbered by `awk` and without the `api-request*` ones, which hold nothing
-  read here; pages follow one another with no pause, and nothing but an
-  ending is judged until the read has caught up with the file (else a long
-  turn's first page would read as cut short), within `READ_BUDGET_MS` past the
-  deadline; only the entries a turn is judged on are kept. The turn is always
-  read from its start, and the cursor never moves back. The notes after an
-  answer cover what was read by the time it was found. The send mark has milliseconds, since the first prompt after it is the
-  anchor.
+  the mark, the transcript's size in bytes before the paste (`b<bytes>`) and
+  the conversation id, so the reply's anchor is searched from where the turn
+  started. `start_session` with a prompt writes the same mark at launch (the
+  remote time, `b0`, the new conversation id, and a fourth field `launch`).
+  The tag lets a later human prompt typed outside this server (at
+  claude.ai/code) take over the anchor: with `launch`, `turnAfter` (`latest`)
+  answers the latest prompt, as it does without a mark, where a mark of
+  `send_prompt` keeps the first prompt after it. A record of 1.5.1 holds a line
+  count (`lines`), turned into an offset by `head -n | wc -c` (that branch of
+  `locate` can go once no 1.5.1 marks remain: each `send_prompt` and each
+  `start_session` with a prompt writes the new form); one with the time
+  alone has its anchor searched from the latest human prompt, as without a
+  mark. Nothing is ever searched by time: a real transcript is not in time
+  order (thousands of main-chain lines older than a line before them). A read
+  that covers everything since the mark (`fromPaste`) takes
+  "no prompt in view" at face value: a notification turn can end in it before
+  the queued prompt comes out. The notes after an answer cover what was read
+  by the time it was found. The send mark has milliseconds, since the first
+  prompt after it is the anchor.
+- **The transcript is read in byte ranges, never from its start** - a reply's
+  window starts at `since`, else at the anchor, and the pages a call reads
+  follow what was written after that point, whatever the size of the session
+  (one real transcript is 61 MB). Offsets are bytes, which never move in a file
+  that is only appended to, and need no `wc -l`: `stat -c %s` gives the end.
+  `locate` runs once per call: it finds the anchor's search start (the mark's
+  offset; for a 1.5.1 mark, its line count counted forward; for a `launch`
+  mark, a mark with the time alone or none, the latest human prompt, read back
+  from the end with `tac`, `latestPrompt`) and the window's start (`since` when
+  its line checks out, `exact`, else the anchor, with the blocks then filtered
+  by the time of `since`, `sinceTime`); reads back stop at `LOCAL_SCAN_BYTES`
+  (64 MiB), and a reply whose start lies further back says that earlier text is
+  left out (`capped`). Every read back (`backRead`) leaves out a last line not
+  whole yet, which tac would glue to the line before it, and is done again,
+  at most 5 times in all, when `stat` says the file grew under it: a line
+  written during the read would shift every offset it counts from the end.
+  `AWK` is mawk where it is installed, else awk, with `LC_ALL=C` either way
+  (byte-based `length`). Then each poll reads one page, `[cursor, end)` capped at
+  `MAX_READ_BYTES`, through `LINE_AWK`: each line comes out
+  as "<offset> <timestamp> <json>", and a line over `BIG_LINE_BYTES` that
+  nothing reads in full (a tool result, a tool call without text, a
+  sub-agent's entry, metadata) as a stub with what the turn logic needs, so a
+  long tool output costs a few bytes; `api-request` lines are dropped. The page
+  ends at the range's end, or at the start of a last line not whole yet (still
+  being written), which the next page reads again; one line longer than a page
+  is skipped. The read never moves back. Pages follow one another with no
+  pause, and nothing is judged until the read has caught up with the file
+  (else a long turn's first page would read as cut short), within
+  `READ_BUDGET_MS` past the deadline, except that an ending in view with
+  the size limit's worth of blocks already read (`buildProgress(...).rest`;
+  `waitForReply` takes `sent` for it) ends the call: the reply is cut there
+  anyway, and its `since`, the last block given, is where the next call reads
+  on, so the rest of the file is not read in this call (`afterNotes` then
+  words the count of later turns as "at least": `partial`, the cursor short
+  of the file's end, as after a read the call's time cut short); only the entries a turn is judged on are
+  kept, through `compactEntry` (tool inputs and results, the top-level
+  `toolUseResult`, thinking bodies dropped). Reads that stay bounded but do not follow the new text, and why:
+  when the window starts after the anchor, `locate` reads `[anchor, window)`
+  once per call on the dev server in index form (`idx`: only the inputs that
+  open turns, turn-closing entries, the entry before each input, and one
+  `@TOOLS <offset> <calls> <agents>` line per run of tool calls between two
+  inputs, `tools`), because the turn logic needs where the anchor's turn ended
+  and later turns began, and how each ended: a read that stopped short of the
+  anchor could miss such a start and take a later turn's ending for the
+  answer. What it sends back follows the turns in that range, whatever their
+  tool calls (a stub per call was 2.18 MB per call for a turn 55 MB long), and
+  the scan itself is mawk over the range (a real 55 MB file in about 70 ms
+  from the page cache, 0.5 s from disk). The activity line counts the calls before the window from
+  `tools`, within the turn's bytes, and those in the window from its entries.
+  The last turn-opening and turn-closing entries, for
+  `mainActivity` and the agent count, are read back from the end with `tac |
+  grep -m 5` (`lastMatches`), at most 64 MiB; the Yield owner lookup searches
+  the last 64 MiB of the main transcript, and still greps whole the other
+  transcripts written since the wait began, as before. The whole call (resume,
+  Esc, locate, wait and paging) ends by `MAX_CALL_MS`, 150 s after it began
+  (`waitBudget`, `budgetEnd`): no read of the transcript starts after it
+  (checked before `locate`, before every poll, the first one and the one after
+  a /clear included), and every read's SSH timeout is `min(30 s, time left +
+  5 s)` (`pollTimeout`), so a call ends within 155 s. A resume or an Esc is
+  not cut by the budget (each of its steps has a timeout of its own): one that
+  alone outlasts the 150 s makes the call end right after it, with nothing
+  read. claude.ai cuts a tool call after about 170 s, and the reply of a cut call is
+  lost; `wait_seconds` is capped at 150 for the same reason. A read that times
+  out ends the call with what the reads before it saw (`timedOut`), as "still
+  working", or as the outcome when those reads had found the turn's ending
+  (its `since` passes the answer, so the answer has to be in the reply),
+  never as an SSH error. What the budget left unread
+  (`readTo` below `fileEnd`) is said, and the reply's `since` points at the
+  last entry read, so the next call reads on from there.
+- **What the main conversation wrote comes back while it works** - a session
+  can write a question mid-turn and carry on for an hour, so `get_reply` and
+  `send_prompt` give, before the outcome, the blocks after `since`
+  (`progressItems`): the text of each main-chain assistant entry (the CLI
+  writes one content block per entry; an entry with several text blocks is one
+  block here), and each prompt this server did not send, as one line. A block
+  is marked by the turn it is in: none for the anchor's turn, `notification
+  turn`, `message from another agent`, `later prompt`, or `before the prompt`
+  for text before the anchor that a `since` from before it reaches. Tool
+  calls, tool results, thinking and sidechains are never blocks. The anchor's
+  own part (its final answer, a command's output or an API error,
+  `answerEntry`) is no block either: once the turn has ended, it comes in its
+  own place, after the blocks before it and before those of the turns after it
+  (`Reply from session`, cut at `MAX_REPLY_CHARS`), whenever it is after
+  `since`, outside the size limit, as in 1.5.1, so a client that never pages
+  still gets it; the blocks the limit cut are counted, in a line before the
+  answer and a notice after it, and the `since` points at the last block
+  given, with the answer's flag (`!<offset>`, see below), so the next call
+  gives them and says the answer was returned (`answer: "returned"`) instead
+  of giving it again: pages of a long turn carry the answer once in all. At
+  or before `since` it is "returned before", and an API error is then no
+  error reply: nothing about it is new. The endings of later turns are always blocks; a note
+  (`afterNotes`) only counts the later turns that have entries after `since`
+  (`afterSince`: past its position, or the entry it cut a block in; later
+  than its time when the position did not check out; all without one) and
+  names their mark. Each reply carries at most `MAX_PROGRESS_CHARS` of
+  blocks, counted as rendered (`renderShown`: each with its time stamp, marks
+  and separator; the status and activity lines, the notes, the final answer,
+  the pane and the `since` line come on top), oldest first; the first block
+  is always given, cut between characters (`cutText`) when it is longer than
+  the whole limit. Every reply opens on `Session "<id>" status:
+  <statusWords>`, the words `list_sessions` uses (the error replies too, where
+  the state is known: `stoppedStatus` for a session not running, which says
+  "being closed for good" or "NOT archived" where `expiryAction` does, also for
+  one that exits during the call), and an activity line (`activityLine`)
+  follows: how long the anchor's turn has run, its tool calls, and its
+  background agents. While it runs: those it launched, and the count the CLI
+  recorded when the turn before it ended (the last `turn_duration` before it,
+  read back from the end once per call, with the newer ones from the pages);
+  once it ended, those running now. A turn another input superseded is over,
+  whatever the session is doing now. The turn's age is measured against the
+  dev server's clock from the same poll (`date -u`), as the send mark is,
+  since its timestamps are the dev server's. `list_sessions` reads that clock
+  in its own shell (a `NOW` line) and uses it for "last active" and for the
+  expiry age, for the same reason.
+- **The client keeps the read position, as `since`** - nothing about what a
+  client has read is kept here: each reply ends on `since: <position>`, and the
+  client passes it back. A position is `<time>@<offset>` (the entry whose line
+  starts at byte `<offset>`, and all before it, were returned), or
+  `<time>@<offset>+<chars>` (only the first `<chars>` characters of that
+  entry's text were: one block longer than a whole reply), `<time>` being that
+  entry's timestamp as `LINE_AWK` reads it (`parseSince`, `formatSince`). The
+  offset makes ties exact: entries written in the same millisecond have
+  distinct positions. It is taken only when the byte before it is a newline
+  and the line at it still has that time (else, as after a /clear, the
+  transcript is not the one it was taken in); otherwise, and for a bare time,
+  the window starts at the anchor and the blocks later than the time are
+  given. A position may end in `!<answer offset>`: the final answer (or
+  command output, or error) whose line starts there was returned, though the
+  position is before it; a reply from a position that checks out does not
+  give that answer again, and one without the flag does, so a lost reply
+  loses nothing. The reply's `since` is the last block given when the size
+  limit cut the blocks (flagged when the answer was given or returned after
+  it); else the last entry read, blocks or not, so a later call does not
+  read again what this one read (after a bare time too: what was read is
+  passed, whatever its timestamps); else the `since` passed; else, when the
+  call read nothing, the send mark's time, which is before the prompt; and
+  with no mark either, `FROM_THE_PROMPT` (`1970-01-01T00:00:00.000Z`), a time
+  before any entry, which reads from the anchor as no `since` does. So the same
+  call with the same `since` gives the same blocks, a cut call loses nothing,
+  and a repeat with the returned `since` gives nothing new. Without a `since`
+  that checks out (none, a bare time, or a position that fell back to its
+  time), the blocks since the anchor are given (`progressItems` drops what is
+  before the anchor's own entry: text a running turn wrote between the paste
+  and the prompt it took in; only a position that checks out reads before
+  it, as "(before the prompt)" blocks), a read that grows with the turn: the tool descriptions
+  tell the client to pass it.
+- **The prompts sent from here are left out** - the client wrote them, so a
+  reply gives only prompts from elsewhere. There is nothing in the transcript
+  that tells them apart: a pasted prompt and one sent from claude.ai/code or
+  typed in the terminal are all `origin.kind: "human"`, `promptSource:
+  "typed"` (a long paste is wrapped in `<pasted_content>`, a short one is not).
+  So each prompt this server puts in is recorded in `<id>.sent` (`send_prompt`
+  appends, `start_session` with a prompt writes the first line; the last
+  `SENT_LOG_LINES` are kept) as its remote time and the digest of its text
+  normalised as the transcript shows it (`promptKey`: the pasted-content
+  wrapper dropped, a slash command as "/name args" with no plugin prefix, as
+  the transcript logs `/plugin:skill` for what was sent as `/skill`, white
+  space collapsed). A
+  prompt whose digest is there is the client's; any other is printed as one
+  line of at most `PROMPT_LINE_CHARS`, marked `prompt from claude.ai/code or
+  the terminal`, since the two cannot be told apart. Sessions from before the
+  log count their `<id>.send` and `<id>.prompt` too. A prompt from elsewhere
+  with the very same text as one sent from here is left out as well.
 - **A prompt pasted into a running turn is folded into it** - the CLI queues
   it; at the turn's next tool boundary it becomes a `queued_command` attachment
   (`{type, prompt, commandMode: "prompt", origin: {kind: "human"}}`) in that
@@ -447,11 +630,18 @@ sessions, and production's would touch the test ones.
 `scripts/e2e.mjs` does all of that against such an instance (`npm run e2e`, on
 the dev server, with `CLAUDE_BIN` set for the blocked-session scenario): every
 tool, closing running, busy and dead sessions with no tmux, process or status
-file left, the trust scenarios, expiry (archived, forgotten, flagged), background
+file left, the trust scenarios, expiry (archived, forgotten, flagged; a session
+killed with `kill -9` first gets one turn, since `--resume` reopens only a
+conversation that holds messages), background
 agents (`background`: a real sub-agent waiting on a shell of its own, next to a
 background shell of the main conversation - a prompt while it runs, an Esc it
 survives, a prompt handed to a notification turn, `get_reply` after one, and
-`interrupt_session` with and without `keep_background_agents`), a real Yield
+`interrupt_session` with and without `keep_background_agents`), text a real
+session writes mid-turn (`progress`: returned by get_reply before the turn
+ends, the same blocks for the same `since` and nothing new for the returned
+one, then the answer once and "returned before", the prompt sent from here
+never shown and one typed in the terminal shown as one line; the prompt goes
+once more when the model skipped its plain-text step), a real Yield
 (listed as waiting, a prompt during it answered with no Esc, and
 `interrupt_session` on it with and without `keep_background_agents`), and
 closing a legacy Remote Control server (a

@@ -61,6 +61,24 @@ function check(cond, what) {
   if (!cond) failures++;
 }
 
+/** A shell step the scenario relies on: where `sh` swallows a failure, this one fails a check. */
+function must(cmd, what) {
+  try {
+    execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+    return true;
+  } catch (err) {
+    check(false, `${what} (${String(err.stderr || err.message).trim()})`);
+    return false;
+  }
+}
+
+/** Make a session look idle for longer than the retention (default 14 days). */
+function age(id) {
+  const tr = transcriptOf(id);
+  if (!tr) return check(false, `the transcript of ${id} is found, to be aged`);
+  return must(`touch -d "40 days ago" "${tr}"`, `the transcript of ${id} is aged`);
+}
+
 const idOf = (text) => text.match(/^Session started: (\S+)/m)?.[1];
 const urlOf = (text) => text.match(/https:\/\/claude\.ai\/code\/session_\w+/)?.[0];
 const panePid = (id) => sh(`tmux display -p -t rc-${id} '#{pane_pid}' 2>/dev/null`);
@@ -70,8 +88,6 @@ const tmuxAlive = (id) => sh(`tmux has-session -t rc-${id} 2>/dev/null && echo y
 const recordExists = (id) => existsSync(`${STATE}/${id}.meta`);
 const filesLeft = (id) => sh(`ls ${STATE} | grep -F ${id}`);
 const transcriptOf = (id) => sh(`find ${PROJECTS} -maxdepth 2 -name "${meta(id).sessionId}.jsonl" | head -n 1`);
-/** Make a session look idle for longer than the retention (default 14 days). */
-const age = (id) => sh(`touch -d "40 days ago" "${transcriptOf(id)}"`);
 const meta = (id) => JSON.parse(readFileSync(`${STATE}/${id}.meta`, "utf-8"));
 
 /** Nothing of the session left running: tmux, process, status file. */
@@ -86,6 +102,20 @@ async function startInteractive(name, extra = {}) {
   const id = idOf(r.text);
   check(!r.isError && id && urlOf(r.text) && /mode: conversational/.test(r.text), `${name}: started empty, conversational, with a URL`);
   return { id, url: urlOf(r.text), pid: panePid(id) };
+}
+
+/**
+ * Give an empty session a conversation. `--resume` reopens only a conversation that holds
+ * messages, and an empty session's transcript has none (mode, permission-mode, session-owner
+ * and bridge-session lines only): killed in that state, a session cannot be resumed to be
+ * closed, and stays unarchived at claude.ai/code. One cheap turn gives it a user and an
+ * assistant entry, and the check waits until both are in the file.
+ */
+async function makeResumable(id) {
+  await call("send_prompt", { id, prompt: "Reply with exactly: OK", wait_seconds: 90 });
+  const messages = () => Number(sh(`grep -cE '"type":"(user|assistant)"' "${transcriptOf(id)}"`)) || 0;
+  for (let i = 0; i < 20 && messages() < 2; i++) await sleep(500);
+  check(messages() >= 2, `${id}: its transcript holds a conversation, so it can be resumed`);
 }
 
 const scenarios = {
@@ -254,7 +284,8 @@ const scenarios = {
     // A session killed outright (as a restart does): expiring it resumes and ends it, archived.
     const a = await startInteractive("e2e-expire");
     if (!a.id) return;
-    sh(`kill -9 ${a.pid}`);
+    await makeResumable(a.id);
+    must(`kill -9 ${a.pid}`, `${a.id}: the session process is killed`);
     await sleep(1500);
     age(a.id);
     let r = await call("list_sessions");
@@ -282,15 +313,16 @@ const scenarios = {
     // One that cannot be archived from here (its transcript is gone): it stays, flagged, with its URL.
     const c = await startInteractive("e2e-expire-gone");
     if (c.id) {
-      sh(`kill -9 ${c.pid}`);
+      await makeResumable(c.id);
+      must(`kill -9 ${c.pid}`, `${c.id}: the session process is killed`);
       await sleep(1500);
       const tr = transcriptOf(c.id);
-      sh(`mv "${tr}" "${tr}.e2e"`);
+      must(`mv "${tr}" "${tr}.e2e"`, `${c.id}: the transcript is moved away`);
       r = await call("list_sessions");
       check(new RegExp(`${c.id}.*NOT archived at claude.ai/code \\(its transcript is gone`).test(r.text) && r.text.includes(c.url),
         "a session that cannot be archived stays listed as NOT archived, with the reason and its URL");
       check(recordExists(c.id), "its record is kept");
-      sh(`mv "${tr}.e2e" "${tr}"`);
+      must(`mv "${tr}.e2e" "${tr}"`, `${c.id}: the transcript is moved back`);
       r = await call("stop_session", { id: c.id });
       check(!r.isError && /archive=200/.test(r.text), "once it can be resumed, stop_session archives it and removes it");
       check(!recordExists(c.id) && !tmuxAlive(c.id), "and it is gone");
@@ -398,8 +430,10 @@ const scenarios = {
       if (/task_notification/.test(last) && /\[engine\] turn \d+ end/.test(sh(`grep -a '\\[engine\\] turn' ${STATE}/${s.id}.debug | tail -n 1`))) break;
     }
     r = await call("get_reply", { id: s.id, wait_seconds: 10 });
-    check(/Reply from session[\s\S]*\n\nLAUNCHED3/.test(r.text) && /opened by background-agent notifications ran; the last one ended with/.test(r.text),
-      "get_reply returns the prompt's answer, with a note on the notification turn after it");
+    check(/Reply from session[\s\S]*\n\nLAUNCHED3/.test(r.text) &&
+      /opened by background-agent notifications ran; (its|their) text, ending included, comes as blocks marked "\(notification turn\)"/.test(r.text) &&
+      /\] \(notification turn\) /.test(r.text),
+      "get_reply returns the prompt's answer, with the notification turn's text as blocks and a note that counts it");
     check(/1 background agent still running/.test(r.text), "and says the sleeper is still running");
 
     // 5. interrupt_session, keeping the agents: nothing to stop in the main conversation.
@@ -538,6 +572,85 @@ const scenarios = {
     } finally {
       if (recordExists(s.id)) await call("stop_session", { id: s.id });
       sh(`pkill -f -x 'sleep 919'; pkill -f -x 'sleep 921'`);
+    }
+  },
+
+  // Text the main conversation writes while its turn runs: get_reply returns it before the
+  // turn ends, after the session status, and every reply ends on `since:`. The same since
+  // gives the same blocks, the returned since gives nothing new, the final answer comes once,
+  // the prompt sent from here never comes back, and one typed in the terminal is one line.
+  async progress() {
+    const s = await startInteractive("e2e-progress");
+    if (!s.id) return;
+    const steps = (tag) =>
+      "Do these steps in order, each as its own message. 1. Write one short sentence as plain text in your message " +
+      `(not with echo or any other tool) that starts with ${tag}-TEXT: and says that you will now wait. ` +
+      "2. Use the Bash tool, in the foreground (not in the background), " +
+      `to run exactly: python3 -c "import time; time.sleep(45)" 3. Reply with exactly: ${tag}-DONE`;
+    const STATUS = (what) => new RegExp(`^Session "${s.id}" status: ${what}`);
+    const sinceOf = (text) => text.match(/\n\nsince: (\S+)$/)?.[1];
+    const blocks = (text) => (text.match(/\n\n\[\d\d:\d\d:\d\d\] [^\n]*/g) || []).join("");
+    const wroteText = (tag) => Number(sh(`grep -ac '"type":"text","text":"${tag}-TEXT' "${transcriptOf(s.id)}"`)) > 0;
+    try {
+      // 1. The text, before the turn ends. The model can skip the plain-text step; then the prompt goes once more.
+      let tag;
+      let start;
+      let mid = "";
+      for (const attempt of ["ONE", "TWO"]) {
+        tag = attempt;
+        const r = await call("send_prompt", { id: s.id, prompt: steps(tag), wait_seconds: 0 });
+        // The CLI can still read idle for a moment after the paste: either is the session's own status.
+        check(!r.isError && STATUS("(working|idle)").test(r.text) && Boolean(sinceOf(r.text)),
+          "send_prompt starts with the session status and ends on since");
+        start = sinceOf(r.text);
+        mid = "";
+        for (let i = 0; i < 20 && !new RegExp(`${tag}-TEXT|${tag}-DONE`).test(mid); i++) {
+          mid = (await call("get_reply", { id: s.id, wait_seconds: 3, since: start })).text;
+        }
+        if (new RegExp(`${tag}-TEXT`).test(mid) || wroteText(tag)) break;
+        console.log(`  (the model skipped the plain-text step for ${tag}; the prompt goes once more)`);
+        await call("get_reply", { id: s.id, wait_seconds: 120, since: start });
+      }
+      check(new RegExp(`${tag}-TEXT`).test(mid) && /still working/.test(mid) && STATUS("working").test(mid) && !new RegExp(`${tag}-DONE`).test(mid),
+        "get_reply returns the text written mid-turn while the turn still runs");
+      check(new RegExp(`\\n\\[\\d\\d:\\d\\d:\\d\\d\\] ${tag}-TEXT`).test(mid) &&
+        /Activity: turn running for [^·]+ · \d+ tool calls? · background agents: 0 launched/.test(mid),
+        "each block has its time, after one activity line");
+      check(!/Do these steps|python3|Bash completed/.test(mid), "neither the prompt sent from here nor the tool call or its result is in the reply");
+      check(filesLeft(s.id).split("\n").every((f) => !/\.seen$/.test(f)), "no read position is kept on the dev server");
+
+      // 2. The same since gives the same blocks; the returned since gives nothing new.
+      const again = (await call("get_reply", { id: s.id, wait_seconds: 0, since: start })).text;
+      check(blocks(again) === blocks(mid) && new RegExp(`${tag}-TEXT`).test(blocks(again)), "the same since gives the same blocks");
+      const after = sinceOf(mid);
+      let r = await call("get_reply", { id: s.id, wait_seconds: 0, since: after });
+      check(!new RegExp(`${tag}-TEXT`).test(r.text) && /wrote no text after `since`/.test(r.text) && /still working/.test(r.text),
+        "a repeat with the returned since returns nothing new, and says so");
+
+      // 3. The end: the answer once, then "returned before".
+      r = await call("get_reply", { id: s.id, wait_seconds: 120, since: sinceOf(r.text) });
+      check(new RegExp(`Reply from session "[^"]+":\\n\\n${tag}-DONE\\n\\nsince: \\S+$`).test(r.text) && !new RegExp(`${tag}-TEXT`).test(r.text) &&
+        /Activity: turn ran for/.test(r.text), "get_reply returns the final answer, without the text it returned before");
+      const end = sinceOf(r.text);
+      r = await call("get_reply", { id: s.id, wait_seconds: 0, since: end });
+      check(/its final answer was returned before/.test(r.text) && !new RegExp(`${tag}-DONE`).test(r.text) && sinceOf(r.text) === end,
+        "a repeat says that the answer was returned before, and repeats no text");
+
+      // 4. A prompt typed in the terminal is one line, marked; its turn's text is marked too.
+      must(`tmux send-keys -t rc-${s.id} -l 'Reply with exactly: TYPED-OK' && sleep 0.5 && tmux send-keys -t rc-${s.id} Enter`,
+        "a prompt is typed into the session's terminal");
+      r = { text: "" };
+      for (let i = 0; i < 20 && !/\(later prompt\) TYPED-OK/.test(r.text); i++) r = await call("get_reply", { id: s.id, wait_seconds: 3, since: end });
+      check(/\] \(prompt from claude\.ai\/code or the terminal\) Reply with exactly: TYPED-OK\n/.test(r.text) && /\(later prompt\) TYPED-OK/.test(r.text),
+        "a prompt from elsewhere comes as one line, and its turn's text as later-prompt blocks");
+
+      const pid = panePid(s.id);
+      r = await call("stop_session", { id: s.id });
+      check(!r.isError && /archive=200/.test(r.text), "stop_session archives it");
+      checkGone(s.id, pid);
+      check(!recordExists(s.id) && filesLeft(s.id) === "", "the record is removed, with the log of prompts sent");
+    } finally {
+      if (recordExists(s.id)) await call("stop_session", { id: s.id });
     }
   },
 

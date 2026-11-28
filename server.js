@@ -44,7 +44,7 @@ const SESSION_RETENTION_DAYS = parseFloat(process.env.SESSION_RETENTION_DAYS || 
 // Where the per-session records live on the dev server (default ~/.claude-rc-mcp). A second
 // instance - a test one - needs its own, or it would manage the first one's sessions.
 const REMOTE_STATE_DIR = process.env.REMOTE_STATE_DIR || "";
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 
 // Run as the server, or imported by the tests for its pure functions - which
 // must not exit on missing configuration nor open a port.
@@ -391,7 +391,9 @@ const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
  *   url      the session URL, as start_session reported it
  *   log      startup log (the pipe is detached once the session is up)
  *   prompt   initial prompt · sys: appended system prompt · send: last prompt sent
- *   pending  the last send_prompt: remote time, transcript line, conversation id
+ *   pending  the last send_prompt: remote time, transcript size in bytes, conversation id
+ *   sent     one line per prompt this server put in: remote time, digest of its text
+ *            (the last SENT_LOG_LINES), so a reply leaves out the prompts the client sent
  *   tr       cached transcript path
  *   debug    Claude Code's debug log (`--debug-file`), rewritten on every launch:
  *            the only record of whether claude.ai/code archived the session, and
@@ -516,11 +518,44 @@ function parseLive(proc, json) {
 const isIdle = (live) => live?.status === "idle" || live?.status === "shell";
 
 /**
+ * The most a read back from the end of a transcript ($TR) covers on the dev
+ * server: what it looks for is normally a few turns back, and the cap keeps a
+ * read that does not find it from going through the whole file.
+ */
+const LOCAL_SCAN_BYTES = 64 * 1024 * 1024;
+
+/** awk on the dev server: mawk where it is installed, as it is the fastest, else awk; byte-based either way. */
+const AWK = `LC_ALL=C "$(command -v mawk || echo awk)"`;
+
+/**
+ * Shell fragment: $TR read back from its end, at most LOCAL_SCAN_BYTES, through
+ * `scan`, whose output it leaves in $BKR. A last line that is not whole yet
+ * (still being written) is left out, since tac would glue it to the line
+ * before it: the scan reads the file's first $BKZ - $BKP bytes, newest line
+ * first. A line written during the scan would shift every offset the scan
+ * counts back from the end, so a scan the file grew under is done again, at
+ * most 5 times in all.
+ */
+const backRead = (scan) =>
+  `for BKI in 1 2 3 4 5; do BKZ=$(stat -c %s "$TR" 2>/dev/null || echo 0); BKP=0; ` +
+  `[ "$(tail -c 1 "$TR" 2>/dev/null | od -An -tx1 | tr -d ' \\n')" = 0a ] || BKP=$(tail -n 1 "$TR" 2>/dev/null | wc -c); ` +
+  `BKR=$(tac "$TR" 2>/dev/null | tail -c +$((BKP + 1)) | head -c ${LOCAL_SCAN_BYTES} | ${scan}); ` +
+  `[ "$(stat -c %s "$TR" 2>/dev/null || echo 0)" = "$BKZ" ] && break; done; `;
+
+/** The last `n` lines of $TR that hold `fixed` and not `without`, oldest first, read back from the end of the file. */
+const lastMatches = (fixed, n = 5, without = null) =>
+  `{ ${backRead(without ? `grep -aF '${fixed}' | grep -avF '${without}' | head -n ${n} | tac` : `grep -aF -m ${n} '${fixed}' | tac`)}printf '%s\\n' "$BKR"; }`;
+
+/** The last turn-closing entries of the transcript: they say how many agents were running when a turn ended. */
+const durationsSection = (section) =>
+  section("DURATIONS") + `[ -n "$TR" ] && ${lastMatches('"subtype":"turn_duration"')}; true; `;
+
+/**
  * Shell fragment, after liveSections (which sets $P), with what mainActivity
  * reads: the last turn line of the debug log, the last turn-opening and
- * turn-closing entries of the transcript (found by grep, so a long turn does
- * not hide them), and - only when the debug log has no turn line - the end of
- * the transcript. While the log says a turn is running, also the Yield calls
+ * turn-closing entries of the transcript (found by a read back from its end,
+ * so a long turn does not hide them), and - only when the debug log has no
+ * turn line - the end of the transcript. While the log says a turn is running, also the Yield calls
  * the main conversation may be waiting in (see yieldSection). The conversation
  * is the one the status file names, else the one in <id>.meta.
  */
@@ -530,8 +565,8 @@ const activitySections = (S, id, section) =>
   `TR=; if [ -n "$SID" ]; then ${transcriptLookup(S, id)} fi; ` +
   engineLines(S, id) +
   section("ENGINE") + `printf '%s\\n' "$E"; ` +
-  section("STARTS") + `[ -n "$TR" ] && grep -a '"turnOrigin":"' "$TR" | tail -n 5; ` +
-  section("DURATIONS") + `[ -n "$TR" ] && grep -a '"subtype":"turn_duration"' "$TR" | tail -n 5; ` +
+  section("STARTS") + `[ -n "$TR" ] && ${lastMatches('"turnOrigin":"', 5, '"isCompactSummary":true')}; ` +
+  durationsSection(section) +
   section("TAIL") + `[ -n "$TR" ] && [ -z "$E" ] && ` +
   `tail -n 200 "$TR" | grep -av '^{"type":"api-request' | tail -n 60; true; ` +
   yieldSection(S, id, section);
@@ -550,7 +585,8 @@ const activitySections = (S, id, section) =>
  * So a Yield of the running turn, started and not ended, is a candidate once
  * YIELD_SETTLE_MS old. It belongs to another agent when its call is written
  * as an agent's: a sidechain entry of the main transcript, or a `tool_use` in
- * any other transcript written to since it started - sub-agents write their
+ * any other transcript written to since it started (of the main transcript,
+ * only its last LOCAL_SCAN_BYTES, where a call made during the wait is) - sub-agents write their
  * calls as they make them, wherever they keep them (another conversation's
  * folder after a /clear, say), its own conversation's sub-agents looked at
  * first. Only the structural `"type":"tool_use","id":` form counts, so a
@@ -574,13 +610,13 @@ const yieldSection = (S, id, section) =>
   `Y=; printf '%s\\n' "$E" | grep -qE '\\] turn [0-9]+ start( |$)' && [ -n "$TR" ] && Y=$(NOW=$(date -u +%s%3N); ` +
   `case "$NOW" in ''|*[!0-9]*) exit 0;; esac; ` +
   `printf '%s\\n' "$G" | grep -a 'tool_dispatch_' | ` +
-  `awk -v t="\${E%% *}" '{ u = ""; for (i = 1; i <= NF; i++) if ($i ~ /^toolUseId=/) u = substr($i, 11); ` +
+  `${AWK} -v t="\${E%% *}" '{ u = ""; for (i = 1; i <= NF; i++) if ($i ~ /^toolUseId=/) u = substr($i, 11); ` +
   `if ($4 == "tool_dispatch_start") s[u] = $1; else delete s[u] } END { for (u in s) if (s[u] >= t) print s[u], u }' | ` +
   `while read -r at yid; do A=$(date -u -d "$at" +%s%3N 2>/dev/null); case "$A" in ''|*[!0-9]*) continue;; esac; ` +
   `[ $((NOW - A)) -ge ${YIELD_SETTLE_MS} ] || continue; ` +
   `O=$(grep -s "^$yid " ${S}/${id}.yield | head -n 1 | cut -d' ' -f2); ` +
   `if [ -z "$O" ]; then U="\\"type\\":\\"tool_use\\",\\"id\\":\\"$yid\\""; O=main; ` +
-  `grep -aF "$U" "$TR" 2>/dev/null | grep -q '"isSidechain":true' && O=other; ` +
+  `tail -c ${LOCAL_SCAN_BYTES} "$TR" 2>/dev/null | grep -aF "$U" | grep -q '"isSidechain":true' && O=other; ` +
   `[ "$O" = main ] && grep -rlF "$U" "\${TR%.jsonl}/subagents" 2>/dev/null | grep -q . && O=other; ` +
   `[ "$O" = main ] && find ${CLAUDE_PROJECTS_DIR} -name '*.jsonl' -newermt "@$((A / 1000 - 5))" ! -path "$TR" ` +
   `-exec grep -lF "$U" {} + 2>/dev/null | grep -q . && O=other; ` +
@@ -968,6 +1004,12 @@ async function launchConversation(S, id, meta, { task = "", resume = false, trus
   if (task) {
     setup.push(remoteWrite(file("prompt"), task));
     args += ` "$(cat ${file("prompt")})"`;
+    // The initial prompt is the first line of a new transcript: the reply is read from there, as after a send_prompt.
+    // The "launch" tag lets a later prompt typed at claude.ai/code take over the anchor (see turnAfter).
+    if (!resume) {
+      setup.push(`{ ${SEND_MARK}printf '%s b0 %s launch' "$SENT" ${sid} > ${file("pending")} && ` +
+        `printf '%s %s\\n' "$SENT" ${promptDigest(task)} > ${file("sent")}; }`);
+    }
   }
   const bypassFlag = meta.bypass ? " --dangerously-skip-permissions" : "";
   const inner = `${CLAUDE_BIN}${bypassFlag} --debug-file ${file("debug")} --rc ${name}${args}`;
@@ -1002,6 +1044,15 @@ async function launchConversation(S, id, meta, { task = "", resume = false, trus
 }
 
 // --- Talking to a live session ---
+
+/**
+ * Shell fragment that sets $SENT to the remote host's time, the "sent at" mark
+ * of <id>.pending. It is compared against timestamps the session writes, so
+ * it is the dev server's clock. Milliseconds where `date` has %N (GNU); whole
+ * seconds elsewhere.
+ */
+const SEND_MARK =
+  `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ); case "$SENT" in *N*) SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z) ;; esac; `;
 
 /**
  * Shell fragment that leaves the transcript of conversation `$SID` in `$TR`,
@@ -1159,20 +1210,137 @@ async function acceptTrustDialog(id) {
 
 const MAX_REPLY_CHARS = 24000;
 
-/** How far back `get_reply` looks when it has no cursor of its own. */
-const INITIAL_TAIL_LINES = 200;
+/**
+ * The time one `get_reply` / `send_prompt` call has, from its start: a resume
+ * and an Esc count in it, and no read of the transcript starts after it.
+ * claude.ai cuts a tool call after about 170 s, and the reply of a cut call is
+ * lost. A read that starts just before the end may run on for POLL_GRACE_MS
+ * (`pollTimeout`), so a call ends within 155 s, unless a resume or an Esc
+ * alone outlasts the 150 s (their steps have timeouts of their own); a read
+ * that times out ends the call with what was read before it.
+ */
+const MAX_CALL_MS = 150000;
+const POLL_TIMEOUT_MS = 30000;
+const POLL_GRACE_MS = 5000;
+
+/** The SSH timeout of a read: min(30 s, the time left in the call's budget + 5 s). */
+const pollTimeout = (budgetEnd, now = Date.now()) =>
+  Math.min(POLL_TIMEOUT_MS, Math.max(0, budgetEnd - now) + POLL_GRACE_MS);
+
+/** The wait of a call that started at `startedAt`: `wait_seconds` capped at what is left of MAX_CALL_MS. */
+function waitBudget(waitSeconds, startedAt, now = Date.now()) {
+  const budgetEnd = startedAt + MAX_CALL_MS;
+  const wait = Math.min(Math.max(waitSeconds, 0), MAX_CALL_MS / 1000);
+  return { budgetEnd, timeoutMs: Math.max(0, Math.min(wait * 1000, budgetEnd - now)), waitSeconds: wait };
+}
+
+/** `text` cut at `n` UTF-16 units, one unit less when that would split a surrogate pair. */
+function cutText(text, n) {
+  let end = Math.min(n, text.length);
+  if (end > 0 && end < text.length) {
+    const unit = text.charCodeAt(end - 1);
+    if (unit >= 0xd800 && unit <= 0xdbff) end--;
+  }
+  return text.slice(0, end);
+}
 
 /**
- * The most one poll reads. `get_reply` starts at the line where the last
- * `send_prompt` pasted its prompt, which can be hours of transcript back - a
- * busy one grows by megabytes an hour - and the server runs in a small pod.
- * Past either cap the read goes on in pages from where it stopped, with no
- * pause between them, so the prompt's turn is always read from its start; it
- * stops as soon as that turn's ending is in.
+ * The most one read of the transcript covers. A reply reads from `since` (or
+ * from the prompt) to the end of the file, which can be hours of a busy
+ * session; past the cap the read goes on in pages from where it stopped, with
+ * no pause between them, within READ_BUDGET_MS past the wait and the call's
+ * own budget.
  */
-const MAX_READ_LINES = 3000;
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 const READ_BUDGET_MS = 120000;
+
+/**
+ * Transcript reads are done by this awk program on the dev server, over a
+ * byte range of the file (`o` is the offset of its first byte). Each line goes
+ * out as "<offset> <timestamp or -> <json>", the offset being where the line
+ * starts in the file: a position that does not move, since the file is only
+ * appended to. Lines longer than `big` that nothing here reads in full -
+ * tool results, tool calls without text, sub-agents' entries, metadata - go
+ * out as a stub with what the turn logic needs, so a reply's cost follows the
+ * text written, whatever the size of the tool output. `api-request` lines are dropped. A last
+ * line "@END <offset after the range> <offset of the last line>" says where
+ * the next read starts (a last line still being written is read again).
+ * With `skip`, the first line is the rest of a line too long for a page, and
+ * is left out.
+ *
+ * With `idx`, only what the turn logic needs of a range before the reply's
+ * window comes out: the inputs that open turns, turn-closing entries, and the
+ * entry right before each input and at the end of the range, in full, which
+ * is how a turn ended. The tool calls between two inputs come out as one line,
+ * "@TOOLS <offset of the first> <calls> <background agents launched>", so
+ * what the range sends back follows its turns, whatever the number of tool calls.
+ * A synthetic assistant line that is no API error ("No response requested.")
+ * is not in the main chain, so it never stands for the entry before an input.
+ *
+ * A compaction summary (`isCompactSummary`) is no input: Claude Code tags it
+ * `turnOrigin: "human"` with the time of the prompt it summarises, yet it
+ * opens no turn.
+ *
+ * The timestamp is the first `"timestamp":"…"` of the line, as `since` is
+ * checked against it (see locate).
+ */
+const BIG_LINE_BYTES = 4096;
+const TS_AWK = String.raw`function ts(l) { return match(l, /"timestamp":"[^"]*"/) ? substr(l, RSTART + 13, RLENGTH - 14) : "" }`;
+const LINE_AWK = TS_AWK + String.raw`
+function has(l, s) { return index(l, s) > 0 }
+function rec(s, t, j) { return s " " (t == "" ? "-" : t) " " j }
+function tname(l,   n) {
+  if (!match(l, /"type":"tool_use","id":"[^"]*","name":"[^"]*"/)) return ""
+  n = substr(l, RSTART, RLENGTH); sub(/.*"name":"/, "", n); sub(/"$/, "", n); return n
+}
+function isbg(l) { return has(l, "\"run_in_background\":true") || has(l, "\"run_in_background\":\"true\"") }
+function tool(l, t,   n) {
+  n = tname(l)
+  if (n == "") return "{\"type\":\"assistant\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"assistant\",\"content\":[]}}"
+  return "{\"type\":\"assistant\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"" n "\",\"background\":" (isbg(l) ? "true" : "false") "}]}}"
+}
+function runs() { if (nt) print "@TOOLS " ft " " nt " " nb; nt = 0; nb = 0 }
+{
+  s = o; o += length($0) + 1
+  if (skip) { skip = 0; next }
+  if (index($0, "{\"type\":\"api-request") == 1) next
+  t = ts($0); h = substr($0, 1, 400); long = length($0) > big
+  role = match(h, /"role":"[a-z]+"/) ? substr(h, RSTART + 8, RLENGTH - 9) : ""
+  if (has(h, "\"isSidechain\":true")) { if (!idx) print rec(s, t, long ? "{\"type\":\"side\",\"isSidechain\":true}" : $0); next }
+  if (role == "assistant") {
+    j = long && !has($0, "{\"type\":\"text\",\"text\":") ? tool($0, t) : $0
+    if (!idx) { print rec(s, t, j); next }
+    if (has($0, "\"model\":\"<synthetic>\"") && !has($0, "\"isApiErrorMessage\":true")) next
+    if (has($0, "\"type\":\"tool_use\"")) { if (!nt) ft = s; nt++; n = tname($0); if ((n == "Agent" || n == "Task") && isbg($0)) nb++ }
+    pend = rec(s, t, j); next
+  }
+  if (role == "user" && has($0, "\"type\":\"tool_result\"")) {
+    j = long ? "{\"type\":\"user\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\"}]}}" : $0
+    if (idx) pend = rec(s, t, j); else print rec(s, t, j)
+    next
+  }
+  input = (role == "user" && (!has($0, "\"isMeta\":true") || has($0, "\"turnOrigin\":\"")) && !has($0, "\"isCompactSummary\":true")) || has(h, "\"type\":\"queued_command\"") || has(h, "\"type\":\"system\"")
+  if (idx) { if (input) { runs(); if (pend != "") print pend; pend = ""; print rec(s, t, $0) }; next }
+  print rec(s, t, long && !input ? "{\"type\":\"other\",\"timestamp\":\"" t "\"}" : $0)
+}
+END { if (idx) { runs(); if (pend != "") print pend }; print "@END " o " " s }`;
+
+/** Shell fragment: the byte range [from, to) of $TR through LINE_AWK. */
+const awkRange = (from, to, { idx = false, skip = false } = {}) =>
+  `tail -c +$((${from} + 1)) "$TR" 2>/dev/null | head -c $((${to} - ${from})) | ` +
+  `${AWK} -v o=${from} -v big=${BIG_LINE_BYTES} -v idx=${idx ? 1 : 0} -v skip=${skip ? 1 : 0} '${LINE_AWK}'`;
+
+/**
+ * Shell fragment that sets $A to where the latest prompt of a human starts in
+ * $TR, read back from its end (backRead). When there is none, the start of
+ * the earliest line read, with " capped" when that is not the start of the
+ * file (a line the cap cut is not counted). A compaction summary is no prompt.
+ */
+const latestPrompt = () =>
+  backRead(`${AWK} -v z=$((BKZ - BKP)) '` + String.raw`function has(l, s) { return index(l, s) > 0 }
+{ zp = z; z -= length($0) + 1
+  if ((has($0, "\"turnOrigin\":\"human\"") && !has($0, "\"isCompactSummary\":true")) || (has(substr($0, 1, 400), "\"type\":\"queued_command\"") && has($0, "\"origin\":{\"kind\":\"human\"}"))) { print z; f = 1; exit } }
+END { if (!f) print (z <= 0 ? 0 : zp " capped") }'`) + `A=$BKR; `;
 
 /** Parse JSONL, ignoring anything that is not a complete object. */
 function parseJsonl(text) {
@@ -1239,6 +1407,8 @@ const isQueuedPrompt = (e) =>
  */
 const NOTIFICATION_RE = /^\s*<task-notification>/;
 const opensAsOther = (e) => ["task_notification", "peer"].includes(e.turnOrigin);
+/** A turn another agent's message opened (`SendMessage`), as opposed to a background agent's notification. */
+const isPeer = (e) => e.turnOrigin === "peer" || e.origin?.kind === "peer";
 // Only the kinds known to come from elsewhere count as such: an unknown tag
 // from a newer CLI is taken for a prompt, as every input was before.
 const isHuman = (e) =>
@@ -1250,11 +1420,13 @@ const COMMAND_OUTPUT_START_RE = /^\s*<(local-command|bash)-(stdout|stderr)>/;
 /**
  * Something that starts a turn: a prompt, or a slash command. The output of a
  * command is logged as a user entry of its own, and is what ends that turn.
+ * The summary a compaction writes is tagged as a prompt, with that prompt's
+ * time, and starts nothing.
  */
 const INTERRUPTED_RE = /^\s*\[Request interrupted by user/;
 const isInput = (e) =>
   e.type === "user"
-    ? !isToolResult(e) && !COMMAND_OUTPUT_START_RE.test(textOf(e)) && !INTERRUPTED_RE.test(textOf(e))
+    ? !e.isCompactSummary && !isToolResult(e) && !COMMAND_OUTPUT_START_RE.test(textOf(e)) && !INTERRUPTED_RE.test(textOf(e))
     : e.type === "system" && textOf(e).includes("<command-name>");
 
 /** Where the reply to a prompt is anchored: a turn a human opened, or a prompt folded into a running turn. */
@@ -1337,12 +1509,18 @@ function outcomeOf(turn) {
  * such a turn was running is folded into it, and then that turn is the one
  * that answers it. The turn runs until the next input opens another
  * (`superseded`); the ones after it are `later`, for the notes.
+ *
+ * With `latest` (the mark start_session wrote at launch), a prompt typed
+ * after the first one, at claude.ai/code, takes over the anchor: the latest
+ * prompt is the one answered, as without a mark at all. A mark of send_prompt
+ * keeps the first prompt after it.
  */
-function turnAfter(entries, sinceIso, { fromPaste = false } = {}) {
+function turnAfter(entries, sinceIso, { fromPaste = false, latest = false } = {}) {
   const chain = mainChain(entries);
   let anchor;
   if (sinceIso) {
     anchor = chain.findIndex((e) => isPromptInput(e) && e.timestamp > sinceIso);
+    if (anchor >= 0 && latest) anchor = chain.findLastIndex(isPromptInput);
     // No anchor is "not started yet" when the read began at the paste, or when
     // the window reaches back before the mark. When a tail window holds only
     // newer entries - a turn long enough to have pushed the prompt out of
@@ -1350,7 +1528,7 @@ function turnAfter(entries, sinceIso, { fromPaste = false } = {}) {
     // from the paste can hold a turn that ended after it, such as one a
     // notification opened while the prompt waited in the queue, so there the
     // timestamps prove nothing.
-    if (anchor === -1 && (fromPaste || chain[0]?.timestamp <= sinceIso)) return { outcome: null, startedAt: null, later: [] };
+    if (anchor === -1 && (fromPaste || chain[0]?.timestamp <= sinceIso)) return { outcome: null, startedAt: null, entries: [], later: [] };
   } else {
     anchor = chain.findLastIndex(isPromptInput);
   }
@@ -1358,14 +1536,15 @@ function turnAfter(entries, sinceIso, { fromPaste = false } = {}) {
   let end = chain.findIndex((e, i) => i > from && opensTurn(chain, i));
   if (end === -1) end = chain.length;
   const turn = chain.slice(from, end);
-  const said = turn.filter((e) => e.type === "assistant").map(textOf).filter((t) => t.trim());
   return {
     outcome: outcomeOf(turn),
     startedAt: anchor >= 0 ? turn[0].timestamp : null,
-    partial: said.pop() || null,
     empty: chain.length === 0,
     superseded: end < chain.length,
-    later: splitTurns(chain, end).map((t) => ({ human: isHuman(t[0]), startedAt: t[0].timestamp, outcome: outcomeOf(t) })),
+    entries: turn,
+    later: splitTurns(chain, end).map((t) => ({
+      human: isHuman(t[0]), peer: isPeer(t[0]), startedAt: t[0].timestamp, outcome: outcomeOf(t), entries: t,
+    })),
   };
 }
 
@@ -1497,7 +1676,7 @@ function metaName(meta) {
 
 const metaSessionId = (meta) => (UUID_RE.test(meta?.sessionId || "") ? meta.sessionId : null);
 
-const saveMeta = (S, id, meta) => sshExec(remoteWrite(`${S}/${id}.meta`, JSON.stringify(meta)));
+const saveMeta = (S, id, meta, opts) => sshExec(remoteWrite(`${S}/${id}.meta`, JSON.stringify(meta)), opts);
 
 /**
  * `meta` following the conversation the session is in now, if a /clear moved
@@ -1518,9 +1697,14 @@ async function readState(S, id) {
     liveSections(id, section) +
     section("META") + `cat ${S}/${id}.meta 2>/dev/null; echo; ` +
     section("PENDING") + `cat ${S}/${id}.pending 2>/dev/null; echo; ` +
+    section("SENT") + `tail -n ${SENT_LOG_LINES} ${S}/${id}.sent 2>/dev/null; ` +
+    // Sessions from before the log: the last prompt sent and the initial one.
+    section("SENTTEXT") + `for f in ${S}/${id}.send ${S}/${id}.prompt; do [ -f "$f" ] && base64 < "$f" | tr -d '\\n'; echo; done; ` +
     section("URL") + `cat ${S}/${id}.url 2>/dev/null; echo; ` +
     section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; true; ` +
-    activitySections(S, id, section)
+    activitySections(S, id, section) +
+    section("NOW") + `date -u +%s%3N; ` +
+    section("MTIME") + `[ -n "$TR" ] && stat -c %Y "$TR" 2>/dev/null; true; `
   );
   const alive = (out.ALIVE || "").includes("yes");
   const live = alive ? parseLive(out.PROC, out.LIVE) : null;
@@ -1538,21 +1722,136 @@ async function readState(S, id) {
     engine,
     meta: parseMeta(out.META),
     pending: parsePending(out.PENDING),
+    sent: sentDigests(out.SENT, out.SENTTEXT),
     url: live?.url || (out.URL || "").trim() || null,
     pane: stripAnsi(out.PANE || ""),
+    // The dev server's clock, and when its transcript was last written.
+    now: remoteNow(out.NOW),
+    lastActive: mtimeMs(out.MTIME),
+  };
+}
+
+/** The dev server's time in epoch ms from a `date -u +%s%3N` section; this host's clock when `date` has no %N. */
+const remoteNow = (text) => (/^\d{13}$/.test((text || "").trim()) ? Number(text.trim()) : Date.now());
+
+/** A file's modification time in epoch ms from a `stat -c %Y` section, or null. */
+const mtimeMs = (text) => (/^\d+$/.test((text || "").trim()) ? Number(text.trim()) * 1000 : null);
+
+/**
+ * A session that is not running, in list_sessions' words. `lastActive` is when
+ * its transcript was last written.
+ */
+const stoppedStatusText = (meta, lastActive, now = Date.now()) =>
+  `${meta?.archivedAt ? "disconnected (archived at claude.ai/code)" : "not running"}` +
+  `${lastActive ? ` (last active ${ago(lastActive, now)} ago)` : ""}, resumable`;
+
+/**
+ * A session's status in the words list_sessions uses, for every state it can
+ * be in. `s` holds `running`, `meta`, `live`, `dialog`, `activity`,
+ * `lastActive`, `url`, and `expiring` (being closed for good) or `flagged`
+ * (cannot be archived from here) as expiryAction decides. `urlBelow` says the
+ * session's URL is printed under the line.
+ */
+function statusWords(s, now = Date.now(), { urlBelow = false } = {}) {
+  const idle = s.lastActive ? ` (last active ${ago(s.lastActive, now)} ago)` : "";
+  if (s.expiring) {
+    return `not active for more than ${SESSION_RETENTION_DAYS} days${idle}: being closed for good (archived at claude.ai/code first)`;
+  }
+  if (s.flagged) {
+    return `not running${idle}, NOT archived at claude.ai/code (${flagReason(s.meta)}). ` +
+      `Archive it by hand${s.url ? (urlBelow ? " at the URL below" : ` at ${s.url}`) : " at https://claude.ai/code"}; stop_session removes it from this list`;
+  }
+  if (s.running) return s.meta?.mode === "session" ? liveStatusText(s.live, s.dialog, now, s.activity) : "running";
+  return stoppedStatusText(s.meta, s.lastActive, now);
+}
+
+/** The status of a session that is not running, as list_sessions words it, expiring and flagged ones included. */
+function stoppedStatus(meta, lastActive, now, url = null) {
+  const action = expiryAction({ meta, searched: true, lastActive, url, now, retentionMs: SESSION_RETENTION_DAYS * 86400000 });
+  return statusWords({ running: false, meta, lastActive, url, expiring: action === "close", flagged: action === "flag" }, now);
+}
+
+/** A session's status in list_sessions' words, from what readState read. */
+const sessionStatus = (state) =>
+  state.alive
+    ? state.meta?.mode === "session"
+      ? statusWords({ running: true, meta: state.meta, live: state.live, dialog: state.live ? null : startupDialog(state.pane), activity: state.activity, expiring: Boolean(state.meta?.expiringSince) }, state.now)
+      : "running"
+    : state.meta?.mode === "session" ? stoppedStatus(state.meta, state.lastActive, state.now, state.url) : null;
+
+/** The first line of a reply: the session's status. */
+const statusLead = (id, status) => (status ? `Session "${id}" status: ${status}\n\n` : "");
+
+/**
+ * <id>.pending: the remote time of the last send_prompt and the size of its
+ * transcript in bytes just before the paste ("b<bytes>"), so the reply is read
+ * from where its turn starts however much came after it. A record of 1.5.1
+ * holds a line count there (`lines`), and older ones the time only. A fourth
+ * field, "launch", marks the record start_session wrote for its initial
+ * prompt, as opposed to one send_prompt wrote.
+ */
+function parsePending(text) {
+  const [at, from, sid, kind] = (text || "").trim().split(/\s+/);
+  if (!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(at || "")) return null;
+  return {
+    at, offset: /^b\d+$/.test(from || "") ? Number(from.slice(1)) : null, lines: /^\d+$/.test(from || "") ? Number(from) : null,
+    sid: UUID_RE.test(sid || "") ? sid : null, ...(kind === "launch" && { launch: true }),
   };
 }
 
 /**
- * <id>.pending: the remote time of the last send_prompt and how many lines its
- * transcript had just before the paste, so the reply is read from where its
- * turn starts however much came after it. Older records hold the time only.
+ * The prompts this server put into a session are left out of its replies:
+ * the client wrote them. Each one is recorded in <id>.sent as its remote time
+ * and a digest of its text, as the transcript shows it once normalised
+ * (promptKey): the pasted-content wrapper of a long paste dropped, a slash
+ * command as "/name args" (a plugin prefix dropped), runs of white space as
+ * one space. The last
+ * SENT_LOG_LINES are kept. A prompt with the same text from elsewhere reads
+ * as this server's too.
  */
-function parsePending(text) {
-  const [at, from, sid] = (text || "").trim().split(/\s+/);
-  if (!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(at || "")) return null;
-  return { at, fromLine: /^\d+$/.test(from || "") ? Number(from) : null, sid: UUID_RE.test(sid || "") ? sid : null };
+const SENT_LOG_LINES = 200;
+
+/**
+ * A slash command without its plugin: the transcript logs "/plugin:skill" for
+ * what was sent as "/skill". Only a whole command name has a plugin: a path
+ * with a line number ("/home/x/a.ts:42") is left as it is.
+ */
+const PLUGIN_COMMAND_RE = /^(\/?)[\w-]+(?::[\w-]+)+$/;
+const bareCommand = (command) => (PLUGIN_COMMAND_RE.test(command) ? command.replace(/^(\/?).*:/, "$1") : command);
+
+/** A prompt in the form it is compared in; `command` turns a slash command's name into what is compared. */
+function promptKey(text, command = bareCommand) {
+  let t = String(text || "");
+  const name = t.match(/<command-name>([^<]*)<\/command-name>/);
+  if (name) {
+    const args = t.match(/<command-args>([\s\S]*?)<\/command-args>/);
+    t = `${command(name[1])} ${args ? args[1] : ""}`;
+  } else {
+    const bang = t.match(/<bash-input>([\s\S]*?)<\/bash-input>/);
+    t = bang ? `!${bang[1]}` : t.replace(/^\/\S+/, command);
+  }
+  return t.replace(/<\/?pasted_content\b[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 }
+
+const promptDigest = (text) => createHash("sha256").update(promptKey(text)).digest("hex").slice(0, 16);
+
+/** The digests of <id>.sent ("<time> <digest>" lines), and of the base64'd prompt files of older sessions. */
+function sentDigests(log, files = "") {
+  const digests = new Set();
+  for (const line of (log || "").split("\n")) {
+    const m = line.trim().match(/^\S+ ([0-9a-f]{16})$/);
+    if (m) digests.add(m[1]);
+  }
+  for (const line of (files || "").split("\n")) if (line.trim()) digests.add(promptDigest(fromB64(line.trim())));
+  return digests;
+}
+
+/** The text of a prompt entry: a user entry's, or a queued prompt's. */
+const promptText = (e) => {
+  if (e.type !== "attachment") return textOf(e);
+  const p = e.attachment?.prompt;
+  return typeof p === "string" ? p : Array.isArray(p) ? p.filter((b) => b?.type === "text").map((b) => b.text).join("\n") : "";
+};
 
 /** Relaunch a conversational session that is not running, in the conversation it was last in. */
 async function resumeConversation(S, id, meta) {
@@ -1569,12 +1868,16 @@ async function resumeConversation(S, id, meta) {
  */
 async function openConversation(S, id) {
   let state = await readState(S, id);
+  // The time of the session's last send mark: what an error reply's `since` falls back on.
+  const markAt = state.pending?.at || null;
   if (!state.meta) {
     return {
       error: state.alive
         ? `Session "${id}" was started by an older version of this server and has no metadata, ` +
           `so its conversation cannot be located. Start a new session to use send_prompt.`
         : `No session with id "${id}". Use list_sessions to see what exists.`,
+      status: state.alive ? "running" : null,
+      markAt,
     };
   }
   if (state.meta.mode !== "session") {
@@ -1583,19 +1886,27 @@ async function openConversation(S, id) {
         `Session "${id}" is a legacy Remote Control *server*, not a conversation - it spawns its sessions ` +
         `as separate processes, so there is nothing to send a prompt to or collect a reply from. Start ` +
         `a new session with start_session and use that; close this one with stop_session.`,
+      status: state.alive ? "running" : stoppedStatus(state.meta, state.lastActive, state.now, state.url),
+      markAt,
     };
   }
 
   let resumed = false;
   if (!state.alive) {
+    // A resume that did not work leaves the session as it was: not running.
+    const status = stoppedStatus(state.meta, state.lastActive, state.now, state.url);
     const launched = await resumeConversation(S, id, state.meta);
-    if (launched.error) return { error: `Session "${id}" was not running and could not be resumed: ${launched.error}.` };
+    if (launched.error) return { error: `Session "${id}" was not running and could not be resumed: ${launched.error}.`, status, markAt };
     if (launched.state === "exited") {
-      return { error: `Session "${id}" was not running, and exited again right after resuming.\n\nLog:\n${logTail(launched.log)}` };
+      return { error: `Session "${id}" was not running, and exited again right after resuming.\n\nLog:\n${logTail(launched.log)}`, status, markAt };
     }
-    if (launched.state === "untrusted") return { error: untrustedMessage(id, launched.dir, { resuming: true }) };
+    if (launched.state === "untrusted") return { error: untrustedMessage(id, launched.dir, { resuming: true }), status, markAt };
     if (launched.state === "dialog") {
-      return { error: `Session "${id}" was not running, so it was resumed - but: ${dialogMessage(id, launched.dialog, { pane: launched.pane })}` };
+      return {
+        error: `Session "${id}" was not running, so it was resumed - but: ${dialogMessage(id, launched.dialog, { pane: launched.pane })}`,
+        status: liveStatusText(null, launched.dialog),
+        markAt,
+      };
     }
     state = await readState(S, id);
     resumed = true;
@@ -1883,138 +2194,393 @@ function archiveLine(closed) {
  * not an error: the caller reports it and the user collects the answer later
  * with `get_reply`.
  *
- * Reading is incremental — each poll asks only for the transcript lines it has
- * not seen. Transcripts routinely reach hundreds of KB (a single tool result
- * can be 70 KB on one line), so re-reading the tail every three seconds would
- * push megabytes through the SSH channel for one turn. The cursor is a line
- * count, taken by `wc -l` on the remote side. `fromLine` starts the read where
- * the transcript stood when the prompt was pasted: right away for
- * `send_prompt`, possibly hours later for `get_reply`, hence the caps.
+ * The transcript is read in byte ranges (LINE_AWK), never from its start:
+ * first `locate` finds where the anchored prompt is and where the reply's
+ * window starts (a `since` that checks out, else the prompt), then each poll
+ * reads only what it has not read, from the window's start to the end of the
+ * file. When `since` is after the prompt, the range between them is read once
+ * per call on the dev server in index form (only inputs, turn endings and a
+ * count per run of tool calls come back), for where the turn's later turns
+ * begin and its tool calls.
  *
- * The status file is read before the transcript on every poll, and Claude Code
- * writes the last entry of a turn before it flips to idle. So "idle, yet the
- * turn has no ending" is a fact about the transcript, not a race with it: the
- * turn was cut short - typically by the restart that a resume recovers from.
+ * "Idle, yet the turn has no ending" means the turn was cut short - typically
+ * by the restart that a resume recovers from. The status file is read before
+ * the transcript on every poll, yet Claude Code can flip to idle a moment
+ * before the turn's last entry can be read, so this is believed only when two
+ * polls see the same status change.
+ *
+ * The whole call, waiting and paging, ends by `budgetEnd` (MAX_CALL_MS after
+ * the call began): no read starts after it, `locate` included, and each read has an SSH
+ * timeout that ends it at most POLL_GRACE_MS after it (`pollTimeout`). A read
+ * that times out ends the call with what the reads before it saw (`timedOut`).
+ * What the budget leaves unread is the next call's: `readTo` below `fileEnd`.
+ *
+ * `mark` is <id>.pending (parsePending); its `launch` says it is the one
+ * start_session wrote: the reply then answers the latest prompt, as it does
+ * without a mark. `since` is parseSince's. `sent` is the digests of the
+ * prompts this server sent (promptDigest), which are no blocks: with them the
+ * call knows when the blocks it read fill a reply.
+ *
+ * Every result also carries what the reply is built from beyond its state:
+ * the turn as read (`turn`), every entry read (`entries`, each with its
+ * offset), where the window starts (`window`), the session's status in
+ * list_sessions' words (`status`), the conversation (`sid`), how far the
+ * transcript was read (`readTo`, out of `fileEnd` bytes), the last entry with
+ * a timestamp read (`lastSeen`), whether the transcript was found (`found`),
+ * whether a read back from the end stopped at its cap (`capped`), and the dev
+ * server's clock at the last poll (`now`), which the turn's timestamps are
+ * measured against.
  */
-async function waitForReply(S, id, meta, sinceIso, { timeoutMs, fromLine = null, sid }) {
-  const deadline = Date.now() + timeoutMs;
-  let entries = [];
-  let cursor = fromLine;
+async function waitForReply(S, id, meta, { timeoutMs, sid, budgetEnd = Date.now() + MAX_CALL_MS, mark = null, since = null, url = null, sent = new Set() }) {
+  const deadline = Math.min(Date.now() + timeoutMs, budgetEnd);
+  const markIso = mark?.at || null;
+  const launch = Boolean(mark?.launch);
+  // What a call returns when its time runs out before a poll has read anything.
+  const unread = (extra) => ({ state: "running", timedOut: true, turn: null, entries: [], window: null, sid, pane: "", status: null, markAt: markIso, now: Date.now(), ...extra });
+  if (Date.now() >= budgetEnd) return unread();
+  let view = null;
+  let at;
+  try {
+    at = await locate(S, id, sid, { mark, since, budgetEnd });
+  } catch (err) {
+    if (!/timed out/i.test(err.message)) throw err;
+    return unread();
+  }
+  let entries = at.index.map(compactEntry);
+  let cursor = at.window;
+  let skip = false;
+  let fileEnd = at.size;
+  let lastSeen = null;
+  let durationsRead = at.durations;
   let endedSeen = null;
+  let idleSeen = null;
   let lastChance = false;
   // Whether everything since the paste is in view: then "no prompt yet" means
-  // just that, whatever the timestamps of what is in view.
-  let fromPaste = fromLine !== null;
+  // just that, whatever the timestamps of what is in view. A mark with the
+  // time alone (older versions) only has the latest prompt to start from.
+  let fromPaste = Boolean(mark) && (mark.launch || (mark.offset ?? mark.lines) != null) && !at.anchorCapped;
   for (;;) {
-    const startExpr = cursor === null
-      ? `START=$(( END > ${INITIAL_TAIL_LINES} ? END - ${INITIAL_TAIL_LINES} : 0 ))`
-      : `START=${cursor}`;
-    const { out } = await sshSections((section) =>
-      section("ALIVE") + `tmux has-session -t rc-${id} 2>/dev/null && echo yes; ` +
-      liveSections(id, section) +
-      engineLines(S, id) +
-      section("ENGINE") + `printf '%s\\n' "$E"; ` +
-      section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; ` +
-      `SID=${sid}; ` + transcriptLookup(S, id) + yieldSection(S, id, section) +
-      `END=0; [ -n "$TR" ] && END=$(wc -l < "$TR" 2>/dev/null || echo 0); ${startExpr}; ` +
-      `STOP=$END; [ $((END - START)) -gt ${MAX_READ_LINES} ] && STOP=$((START + ${MAX_READ_LINES})); ` +
-      section("FROM") + `echo "$START $STOP $END"; ` +
-      section("TR") + `[ -n "$TR" ] && [ "$STOP" -gt "$START" ] && ` +
-      `awk -v a="$START" -v b="$STOP" 'NR > b { exit } NR > a { print NR " " $0 }' "$TR" 2>/dev/null | ` +
-      `grep -av '^[0-9]* {"type":"api-request' | head -c ${MAX_READ_BYTES}; true`,
-      { timeoutMs: 30000 }
-    );
+    // No read starts past the call's budget, not even the first poll, one that would continue paging or one that follows a /clear.
+    if (Date.now() >= budgetEnd) return view || unread({ entries, window: at.window });
+    let out;
+    try {
+      ({ out } = await sshSections((section) =>
+        section("ALIVE") + `tmux has-session -t rc-${id} 2>/dev/null && echo yes; ` +
+        liveSections(id, section) +
+        engineLines(S, id) +
+        section("ENGINE") + `printf '%s\\n' "$E"; ` +
+        section("PANE") + `tmux capture-pane -p -S -60 -t rc-${id} 2>/dev/null; ` +
+        `SID=${sid}; ` + transcriptLookup(S, id) + yieldSection(S, id, section) +
+        section("NOW") + `date -u +%s%3N; ` +
+        section("FOUND") + `[ -n "$TR" ] && echo yes; ` +
+        section("MTIME") + `[ -n "$TR" ] && stat -c %Y "$TR" 2>/dev/null; true; ` +
+        (durationsRead === null ? durationsSection(section) : "") +
+        `SIZE=0; [ -n "$TR" ] && SIZE=$(stat -c %s "$TR" 2>/dev/null || echo 0); START=${cursor}; ` +
+        `STOP=$SIZE; [ $((STOP - START)) -gt ${MAX_READ_BYTES} ] && STOP=$((START + ${MAX_READ_BYTES})); ` +
+        section("FROM") + `echo "$START $STOP $SIZE"; ` +
+        section("TR") + `[ -n "$TR" ] && [ "$STOP" -gt "$START" ] && ${awkRange("$START", "$STOP", { skip })}; true`,
+        { timeoutMs: pollTimeout(budgetEnd) }
+      ));
+    } catch (err) {
+      if (!/timed out/i.test(err.message)) throw err;
+      return view ? { ...view, timedOut: true } : unread({ entries, window: at.window });
+    }
     const alive = (out.ALIVE || "").includes("yes");
     const live = alive ? parseLive(out.PROC, out.LIVE) : null;
     const pane = stripAnsi(out.PANE || "");
 
-    // A /clear switched the session to a new conversation, and a new file.
+    // A /clear switched the session to a new conversation, and a new file:
+    // read from its start, and no position in the old one counts.
     if (live?.sessionId && live.sessionId !== sid) {
       sid = live.sessionId;
       cursor = 0;
+      skip = false;
+      durationsRead = null;
       entries = [];
+      at = { ...at, window: 0, anchor: 0, exact: false, sinceTime: since?.iso || null, tools: [] };
       fromPaste = false;
       meta = { ...meta, sessionId: sid };
-      await saveMeta(S, id, meta);
+      // A few bytes with a short timeout that ends within POLL_GRACE_MS of the call's budget, none past it; a miss is harmless, as the next call records the new conversation too (followConversation).
+      const saveMs = Math.min(POLL_GRACE_MS, budgetEnd + POLL_GRACE_MS - Date.now());
+      if (saveMs > 0) {
+        try {
+          await saveMeta(S, id, meta, { timeoutMs: saveMs });
+        } catch (err) {
+          if (!/timed out/i.test(err.message)) throw err;
+        }
+      }
+      const now = remoteNow(out.NOW);
+      view = {
+        state: "running", turn: null, entries: [], window: 0, sid, pane, live, now, markAt: markIso,
+        status: liveStatusText(live, null, now, null),
+      };
       continue;
     }
 
-    const read = readPage(out.FROM, out.TR);
+    const found = (out.FOUND || "").includes("yes");
+    if (durationsRead === null && found) durationsRead = out.DURATIONS || "";
+    const read = readPage(out.FROM, out.TR, { skip });
     if (read) {
-      // Only what a turn is judged on is kept: a long turn read in pages
-      // would otherwise hold every tool result of it.
-      entries.push(...read.entries.filter((e) => isTurnDuration(e) || mainChain([e]).length));
-      cursor = read.cursor;
+      // Only what a turn is judged on is kept, and of that no tool input or
+      // output: a long turn read in pages would otherwise hold all of them.
+      for (const e of read.entries) if (e[TS] && e[OFF] < read.next) lastSeen = { offset: e[OFF], time: e[TS] };
+      entries.push(...read.entries.filter((e) => e[OFF] < read.next && (isTurnDuration(e) || mainChain([e]).length)).map(compactEntry));
+      cursor = read.next;
+      skip = read.skip;
+      fileEnd = read.size;
     }
 
     // Ending first: a session can finish its turn and exit in the same tick.
-    const turn = turnAfter(entries, sinceIso, { fromPaste });
+    const turn = turnAfter(entries, markIso, { fromPaste, latest: launch });
     const engine = parseEngine(out.ENGINE);
-    const activity = mainActivity({ live, engine, starts: entries, durations: entries, tail: entries, yielding: parseYield(out.YIELD), yieldTail: parseJsonl(out.YTAIL || "") });
-    if (turn.outcome) return { ...turn.outcome, pane, after: afterNotes(turn, activity) };
-    // Nothing else is judged until the read has caught up with the file: the
-    // turn's ending may be on a page not read yet. A backlog too long to read
-    // within a further READ_BUDGET_MS past the deadline is left for next time.
-    if (read?.more) {
-      if (Date.now() < deadline + READ_BUDGET_MS) continue;
-      return { state: "running", pane };
-    }
-    if (!alive) return { state: "exited", pane };
-    if (live?.status === "waiting") return { state: "waiting", waitingFor: live.waitingFor, pane };
+    // The last turn-closing entries of the transcript, with those of the pages read since:
+    // the count of agents still running comes from the turn before the prompt.
+    const closed = parseJsonl(durationsRead || "");
+    const lastClosed = closed.filter(isTurnDuration).at(-1)?.timestamp || "";
+    const durations = [...closed, ...entries.filter((e) => isTurnDuration(e) && e.timestamp > lastClosed)];
+    const activity = mainActivity({ live, engine, starts: entries, durations, tail: entries, yielding: parseYield(out.YIELD), yieldTail: parseJsonl(out.YTAIL || "") });
+    const now = remoteNow(out.NOW);
+    const status = alive
+      ? liveStatusText(live, live ? null : startupDialog(pane), now, activity)
+      : stoppedStatus(meta, mtimeMs(out.MTIME), now, url);
+    const done = (result) => ({
+      ...result, pane, turn, activity, live, status, sid, entries, window: at.window, exact: at.exact, sinceTime: at.sinceTime,
+      tools: at.tools, readTo: cursor, fileEnd, lastSeen, found, now, markAt: markIso, capped: at.anchorCapped,
+    });
+    const notesAfter = () => afterNotes(turn, activity, { since, exact: at.exact, sinceTime: at.sinceTime, partial: cursor < fileEnd });
+    // A call that ends before the next page with an ending in view gives it:
+    // its `since` passes the answer, which a later call takes as returned.
+    view = turn.outcome ? done({ ...turn.outcome, after: notesAfter() }) : done({ state: "running" });
+    // Nothing is judged until the read has caught up with the file: the turn's
+    // ending, or later turns' text, may be on a page not read yet. A backlog too
+    // long to read within a further READ_BUDGET_MS past the deadline, or past
+    // the end of the call's own budget, is left unread. An ending in view with
+    // the size limit's worth of blocks read ends the call too: the reply is
+    // cut there, and its `since` is where the next call continues.
+    if (
+      read?.more && Date.now() < Math.min(deadline + READ_BUDGET_MS, budgetEnd) &&
+      !(turn.outcome && buildProgress(view, { since, sent }).rest)
+    ) continue;
+    if (turn.outcome) return view;
+    if (read?.more) return view;
+    if (!alive) return done({ state: "exited" });
+    if (live?.status === "waiting") return done({ state: "waiting", waitingFor: live.waitingFor });
     // Cut short: another turn opened after ours, or the main conversation is
     // no longer running one - by the status file when idle, by the debug log
-    // when background agents keep the status busy. The log is only believed on
-    // the second read: the CLI may log the turn's end a moment before the last
-    // entry of the turn reaches the transcript.
+    // when background agents keep the status busy. Both are only believed on
+    // the second read of the same change: the CLI may log the turn's end, or
+    // flip its status to idle, a moment before the last entry of the turn can
+    // be read from the transcript.
     const engineEnded = engine && !engine.running && turn.startedAt && Date.parse(engine.at) > Date.parse(turn.startedAt);
+    const idleEnded = isIdle(live) && turn.startedAt && live.statusUpdatedAt > Date.parse(turn.startedAt);
     if (
       turn.startedAt &&
       (turn.superseded ||
-        (isIdle(live) && live.statusUpdatedAt > Date.parse(turn.startedAt)) ||
+        (idleEnded && idleSeen === live.statusUpdatedAt) ||
         (engineEnded && endedSeen === engine.turn))
     ) {
-      return { state: "ended", partial: turn.partial, pane, after: afterNotes(turn, activity) };
+      return done({ state: "ended", after: notesAfter() });
     }
     endedSeen = engineEnded ? engine.turn : null;
-    if (isIdle(live) && !sinceIso && turn.empty) return { state: "nothing", pane };
+    idleSeen = idleEnded ? live.statusUpdatedAt : null;
+    if (isIdle(live) && !markIso && turn.empty) return done({ state: "nothing" });
     const dialog = live ? null : startupDialog(pane);
-    if (dialog) return { state: "dialog", dialog, pane };
-    if (!live && PERMISSION_RE.test(pane)) return { state: "awaiting_permission", pane };
+    if (dialog) return done({ state: "dialog", dialog });
+    if (!live && PERMISSION_RE.test(pane)) return done({ state: "awaiting_permission" });
     // A turn end seen only once is checked once more, even past the deadline
     // (`wait_seconds: 0` included), so a cut-short turn is not reported as
-    // running for as long as background agents keep the status busy.
-    if (Date.now() >= deadline && !(endedSeen !== null && !lastChance)) return { state: "running", pane };
-    if (Date.now() >= deadline) lastChance = true;
-    // More transcript waiting to be read is read at once.
-    if (!read?.more) await sleep(lastChance ? 1500 : 3000);
+    // running for as long as background agents keep the status busy. Not past
+    // the call's budget, though: that check ends the call.
+    const late = Date.now() >= deadline;
+    const confirming = endedSeen !== null || idleSeen !== null;
+    if (late && (Date.now() >= budgetEnd || lastChance || !confirming)) return view;
+    if (late) lastChance = true;
+    // The poll that confirms a turn end comes after the full delay, whatever the
+    // deadline says, or a few milliseconds would not be enough for the transcript.
+    // Any other sleep ends at the deadline, where the next poll is the last one.
+    // The call's budget limits them all.
+    await sleep(Math.max(0, Math.min(lastChance ? 1500 : 3000, (confirming || lastChance ? budgetEnd : deadline) - Date.now())));
   }
 }
 
 /**
- * One page of transcript, as waitForReply's remote side sends it: "<start>
- * <stop> <end>" (lines already read, last line sent, lines in the file), then
- * the lines start+1..stop, each prefixed with its number and without the
- * `api-request*` ones, cut at MAX_READ_BYTES. The cursor moves to the last
- * line sent, or, when the byte cap cut the page short, to the last whole line
- * received - past it if not even one fit. It never moves back: a file that
- * could not be found, or shrank, is read again on the next poll.
+ * Each entry read keeps where its line starts in the file (OFF) and the
+ * timestamp LINE_AWK saw (TS), which is what `since` holds and is checked
+ * against.
  */
-function readPage(from, chunk = "") {
-  const [start, stop, end] = (from || "").trim().split(" ").map(Number);
-  if (![start, stop, end].every(Number.isInteger) || end < start) return null;
+const OFF = Symbol("offset");
+const TS = Symbol("time");
+const offsetOf = (e) => e?.[OFF] ?? -1;
+
+/** LINE_AWK's lines ("<offset> <time or -> <json>") as entries; a line that is not whole JSON is left out. */
+function awkEntries(text = "") {
   const entries = [];
-  let last = start;
-  for (const line of chunk.split("\n")) {
-    const m = line.match(/^(\d+) (\{.*)$/);
+  for (const line of text.split("\n")) {
+    const m = line.match(/^(\d+) (\S+) (\{.*)$/);
     if (!m) continue;
     try {
-      entries.push(JSON.parse(m[2]));
-      last = Math.max(last, Number(m[1]));
-    } catch { /* the line the byte cap cut */ }
+      const entry = JSON.parse(m[3]);
+      entry[OFF] = Number(m[1]);
+      entry[TS] = m[2] === "-" ? "" : m[2];
+      entries.push(entry);
+    } catch { /* a line cut by the end of the range */ }
   }
-  const cut = Buffer.byteLength(chunk) >= MAX_READ_BYTES;
-  const cursor = !cut ? stop : last > start ? last : start + 1;
-  return { entries, cursor, more: cursor < end };
+  return entries;
+}
+
+/**
+ * One page of transcript, as waitForReply's remote side sends it: "<start>
+ * <stop> <size>" (where the page starts, where it ends, the size of the file,
+ * in bytes), then LINE_AWK's output for that range. The next page starts
+ * where this one ends, or, when its last line is not whole yet (still being
+ * written, or cut by the end of the page), where that line starts. A line
+ * longer than a whole page is skipped (`skip` on the next page). It never
+ * moves back.
+ */
+function readPage(from, chunk = "", { skip = false } = {}) {
+  const [start, stop, size] = (from || "").trim().split(" ").map(Number);
+  if (![start, stop, size].every(Number.isInteger) || size < start) return null;
+  const end = chunk.match(/^@END (\d+) (\d*)$/m);
+  if (stop <= start || !end) return { entries: [], next: start, skip, size, more: start < size };
+  const after = Number(end[1]);
+  const lastStart = end[2] === "" ? start : Number(end[2]);
+  let next = stop;
+  let skipNext = false;
+  if (after !== stop) {
+    if (lastStart > start) next = lastStart;
+    else if (stop - start >= MAX_READ_BYTES) skipNext = true;
+    else { next = start; skipNext = skip; }
+  }
+  const entries = awkEntries(chunk).filter((e) => e[OFF] < next);
+  return { entries, next, skip: skipNext, size, more: next < size };
+}
+
+/**
+ * <since> as a client passes it back: "<time>@<offset>" when the entry whose
+ * line starts at <offset> of the transcript, and everything before it, was
+ * returned; "<time>@<offset>+<chars>" when only the first <chars> characters
+ * of that entry's text were (one block longer than a whole reply). <time> is
+ * that entry's timestamp: the position is only taken when the line at
+ * <offset> still has it (else the transcript is not the one the position was
+ * taken in, after a /clear say), and the time alone is used then, as for a
+ * bare "<time>": what is later than it, read from the prompt on.
+ *
+ * A position can end in "!<answer offset>": the final answer (or command
+ * output, or error) whose line starts at <answer offset> was returned too,
+ * although the position is before it - the size limit cut the blocks before
+ * it. A reply from such a position does not give that answer again while the
+ * position checks out. Without the flag, the answer comes again.
+ */
+const SINCE_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)(?:@(\d{1,15})(?:\+(\d{1,9}))?(?:!(\d{1,15}))?)?$/;
+
+function parseSince(text) {
+  const m = String(text ?? "").trim().match(SINCE_RE);
+  if (!m || Number.isNaN(Date.parse(m[1]))) return null;
+  // Compared as text with the transcript's timestamps, which have milliseconds.
+  const iso = new Date(m[1]).toISOString();
+  if (m[2] === undefined) return { time: m[1], iso };
+  return {
+    time: m[1], iso, offset: Number(m[2]), chars: m[3] === undefined ? 0 : Number(m[3]),
+    ...(m[4] !== undefined && { answered: Number(m[4]) }),
+  };
+}
+
+const formatSince = (p) =>
+  p.offset === undefined ? p.time : `${p.time}@${p.offset}${p.chars ? `+${p.chars}` : ""}${p.answered !== undefined ? `!${p.answered}` : ""}`;
+
+/**
+ * The `since` of a reply that read nothing, with no `since` and no send mark
+ * to fall back on: a time before any entry, which reads from the prompt the
+ * reply answers, as no `since` does, so the next call loses nothing.
+ */
+const FROM_THE_PROMPT = "1970-01-01T00:00:00.000Z";
+
+/**
+ * Before the first poll: where to look for the prompt the reply answers (the
+ * anchor) and where the reply's window starts, both as byte offsets. The
+ * anchor is searched from the send mark's offset; for a mark of 1.5.1, from
+ * the end of its line count, counted forward; and, for a session started with
+ * a prompt (`launch`), without a mark or with a mark that has its time alone,
+ * from the latest prompt of a human, read back from the end of the file
+ * (latestPrompt). Nothing is searched by time: a transcript is not in time
+ * order. The window starts at `since` when its line checks out (`exact`),
+ * else at the anchor, and the blocks are then the ones later than the time of
+ * `since` (`sinceTime`). When the window starts after the anchor, the range
+ * between them is read in index form (LINE_AWK's `idx`): it is what says
+ * where the anchor's turn ends and later turns begin before `since`, and how
+ * each ended. A read that stopped short of the anchor could miss such a
+ * start, and take a later turn's ending for the answer. What it sends back is
+ * one record per input and one line per run of tool calls (`tools`), which is
+ * also where the activity line counts the turn's calls before `since`. The
+ * last turn-closing entries are read back from the end of the file.
+ */
+async function locate(S, id, sid, { mark, since, budgetEnd }) {
+  // The line count of a 1.5.1 mark: this branch can go once no 1.5.1 marks remain.
+  const anchor = mark?.offset != null && !mark.launch
+    ? `A=${mark.offset}; `
+    : mark?.lines != null ? `A=$(head -n ${mark.lines} "$TR" 2>/dev/null | wc -c); ` : latestPrompt();
+  const window = since?.offset !== undefined
+    ? `O=${since.offset}; if [ "$O" -le "$SIZE" ]; then ` +
+      `if [ "$O" -eq 0 ]; then B=0a; else B=$(tail -c +$O "$TR" | head -c 1 | od -An -tx1 | tr -d ' \\n'); fi; ` +
+      `[ "$B" = 0a ] && [ "$(tail -c +$((O + 1)) "$TR" | head -n 1 | ${AWK} '${TS_AWK} { print ts($0); exit }')" = "${since.time}" ] && W="$O exact"; fi; `
+    : "";
+  const { out } = await sshSections((section) =>
+    `SID=${sid}; ` + transcriptLookup(S, id) +
+    `SIZE=0; A=0; W=0; ` +
+    `if [ -n "$TR" ]; then ${anchor}case "$A" in ''|*[!0-9\\ a-z]*) A=0 ;; esac; ` +
+    `SIZE=$(stat -c %s "$TR" 2>/dev/null || echo 0); [ "\${A%% *}" -gt "$SIZE" ] && A=$SIZE; W=\${A%% *}; ${window}fi; ` +
+    section("SIZE") + `echo "$SIZE"; ` +
+    section("ANCHOR") + `echo "$A"; ` +
+    section("WINDOW") + `echo "$W"; ` +
+    section("INDEX") + `Ao=\${A%% *}; Wo=\${W%% *}; [ -n "$TR" ] && [ "\${Wo:-0}" -gt "\${Ao:-0}" ] && ${awkRange("$Ao", "$Wo", { idx: true })}; ` +
+    durationsSection(section),
+    { timeoutMs: pollTimeout(budgetEnd) }
+  );
+  const num = (text) => {
+    const [n, flag] = (text || "").trim().split(/\s+/);
+    return { n: /^\d+$/.test(n || "") ? Number(n) : 0, flag: flag || "" };
+  };
+  const size = num(out.SIZE).n;
+  const a = num(out.ANCHOR);
+  const w = num(out.WINDOW);
+  const index = awkEntries(out.INDEX).filter((e) => isTurnDuration(e) || mainChain([e]).length);
+  const tools = [...(out.INDEX || "").matchAll(/^@TOOLS (\d+) (\d+) (\d+)$/gm)]
+    .map((m) => ({ offset: Number(m[1]), calls: Number(m[2]), agents: Number(m[3]) }));
+  return {
+    size, anchor: a.n, anchorCapped: a.flag === "capped", window: w.n,
+    exact: w.flag === "exact", sinceTime: since && w.flag !== "exact" ? since.iso : null,
+    index, tools, durations: out.DURATIONS ?? null,
+  };
+}
+
+/** The tools that launch an agent; with `run_in_background` it runs on after the call. */
+const AGENT_TOOLS = new Set(["Agent", "Task"]);
+// Models also pass the flag as the string "true", and the CLI takes it.
+const inBackground = (input) => input?.run_in_background === true || input?.run_in_background === "true";
+
+/**
+ * What waitForReply keeps of an entry: each tool call cut down to its name
+ * and whether it launched a background agent, each tool result to the call it
+ * answers, each thinking block to its type. The entry's top-level `toolUseResult` (the tool's
+ * output a second time, often the largest field of a line) goes too. Nothing
+ * here reads them, and a long turn read in pages would otherwise hold every
+ * file it wrote and every output it read. What the turn logic reads stays:
+ * types, timestamps, origins, text, the tool_use blocks' name and flag, and
+ * the id of each tool result.
+ */
+function compactEntry(e) {
+  if (!e || typeof e !== "object") return e;
+  const rest = { ...e };
+  delete rest.toolUseResult;
+  const content = e.message?.content;
+  if (!Array.isArray(content)) return rest;
+  const blocks = content.map((b) => {
+    if (b?.type === "thinking" || b?.type === "redacted_thinking") return { type: b.type };
+    if (b?.type === "tool_use") return { type: "tool_use", id: b.id, name: b.name, background: b.background ?? inBackground(b.input) };
+    return b?.type === "tool_result" ? { type: "tool_result", tool_use_id: b.tool_use_id } : b;
+  });
+  // The rest spread keeps OFF and TS: it copies an object's own symbol keys too.
+  return { ...rest, message: { ...e.message, content: blocks } };
 }
 
 /** Last `n` non-empty lines of a rendered pane — the "what is it doing" hint. */
@@ -2023,17 +2589,24 @@ function paneTail(pane, n = 8) {
   return lines.slice(-n).join("\n");
 }
 
-const clip = (text) =>
-  text.length > MAX_REPLY_CHARS
-    ? `${text.slice(0, MAX_REPLY_CHARS)}\n\n… (truncated at ${MAX_REPLY_CHARS} characters)`
-    : text;
+function clip(text) {
+  if (text.length <= MAX_REPLY_CHARS) return text;
+  const kept = cutText(text, MAX_REPLY_CHARS);
+  return `${kept}\n\n… (cut at ${MAX_REPLY_CHARS} characters: ${text.length - kept.length} more ` +
+    `characters are not shown here; the full text is in the session at claude.ai/code)`;
+}
 
 /**
  * Said after the answer: background work still running in the session, and
- * the turns its notifications opened after ours, with what the last one said.
- * Those turns are never the answer, but they are what the session did next.
+ * the turns opened after ours that have entries after `since` (as
+ * selectBlocks takes it: `exact`, `sinceTime`; all of them without one), by
+ * who opened them. Those turns are never the answer, but they are what the
+ * session did next. Their text, endings included, comes as blocks (see
+ * progressItems): a note only counts them and names their mark. With
+ * `partial` (the read stopped before the end of the transcript) the counts are
+ * a minimum: later turns may be in the part not read.
  */
-function afterNotes(turn, activity) {
+function afterNotes(turn, activity, { since = null, exact = false, sinceTime = null, partial = false } = {}) {
   const notes = [];
   if (activity?.state === "background") {
     const what = agentsText(activity.agents);
@@ -2046,74 +2619,394 @@ function afterNotes(turn, activity) {
   } else if (activity?.state === "turn" && activity.notification) {
     notes.push("A turn opened by a background agent's notification is running in this session now.");
   }
-  const short = (text) => (text.length > 2000 ? `${text.slice(0, 2000)}…` : text);
-  const after = (turn.later || []).filter((t) => !t.human);
-  const last = after.filter((t) => t.outcome?.state === "done").pop();
-  if (last) {
+  const pos = { exact: exact && since?.offset !== undefined, sinceTime };
+  const inView = (turn.later || []).filter((t) => t.entries.some((e) => afterSince(offsetOf(e), e.timestamp || "", since, pos)));
+  const after = inView.filter((t) => !t.human);
+  if (after.length) {
+    const peers = after.filter((t) => t.peer).length;
+    const by = peers === after.length
+      ? "messages from other agents"
+      : peers ? "background-agent notifications or messages from other agents" : "background-agent notifications";
+    const marks = [peers < after.length && `"(${LATER_MARK.notification})"`, peers && `"(${LATER_MARK.peer})"`].filter(Boolean).join(" or ");
+    const count = partial ? `at least ${plural(after.length, "turn")}` : after.length === 1 ? "a turn" : `${after.length} turns`;
     notes.push(
-      `Since this answer, ${after.length === 1 ? "a turn" : `${after.length} turns`} opened by background-agent ` +
-      `notifications ran; the last one ended with:\n${short(last.outcome.reply)}`
+      `Since this answer, ${count} opened by ${by} ran; ` +
+      `${after.length === 1 ? "its" : "their"} text, ending included, comes as blocks marked ${marks}.`
     );
   }
-  const prompts = (turn.later || []).filter((t) => t.human);
+  const prompts = inView.filter((t) => t.human);
   if (prompts.length) {
-    const answered = prompts.filter((t) => t.outcome?.state === "done").pop();
+    const count = partial
+      ? `At least ${plural(prompts.length, "later prompt")}`
+      : prompts.length === 1 ? "A later prompt" : `${prompts.length} later prompts`;
     notes.push(
-      `${prompts.length === 1 ? "A later prompt" : `${prompts.length} later prompts`} (from claude.ai/code or the ` +
-      `terminal) ran after this one` + (answered ? `; the latest answer:\n${short(answered.outcome.reply)}` : ".")
+      `${count} ran after this one; ` +
+      `${prompts.length === 1 ? "it comes" : "each comes"} as a block marked "(${OTHER_PROMPT})" when it did not come from this server, ` +
+      `and the text of ${prompts.length === 1 ? "its turn" : "their turns"} as blocks marked "(${LATER_MARK.prompt})".`
     );
   }
   return notes;
 }
 
-function formatOutcome(id, result, { url, waitedSeconds, notes = [] }) {
+// --- What the main conversation wrote while it worked ---
+
+/** How a block is marked by the turn it is in: none for the prompt's own turn. */
+const LATER_MARK = { notification: "notification turn", peer: "message from another agent", prompt: "later prompt", before: "before the prompt" };
+const OTHER_PROMPT = "prompt from claude.ai/code or the terminal";
+const PROMPT_LINE_CHARS = 120;
+
+/** A prompt as one short line: its text with no line breaks, a command with its plugin, cut at PROMPT_LINE_CHARS. */
+function promptLine(e) {
+  const t = promptKey(promptText(e), (command) => command);
+  return t.length > PROMPT_LINE_CHARS ? `${cutText(t, PROMPT_LINE_CHARS - 1)}…` : t;
+}
+
+/** The states whose last entry is the turn's own part of the reply: its final answer, a command's output, or an API error. */
+const ANSWER_STATES = new Set(["done", "command", "error"]);
+const answerEntry = (turn) => (ANSWER_STATES.has(turn?.outcome?.state) ? turn.entries.at(-1) : null);
+
+/**
+ * The blocks of a reply, in transcript order, from the window's start: the
+ * text of each of the main conversation's assistant entries, and each prompt
+ * that this server did not send (`sent`: promptDigest of each), as one line.
+ * A block is marked by the turn it is in (LATER_MARK); one in the prompt's
+ * own turn has no mark. Tool calls, tool results, thinking and sub-agents'
+ * entries are never blocks, nor is the turn's final answer, which the reply
+ * gives on its own. Without a `since` that checks out (none, a time alone, or
+ * a position whose line no longer holds its entry), nothing before the
+ * prompt's own entry is a block: the text a notification turn wrote between
+ * the paste and the prompt it took in belongs to the turn before it.
+ *
+ * A block's position is where its entry's line starts in the transcript
+ * (`offset`): the CLI writes each content block as an entry of its own, so an
+ * entry's text blocks, should it have several, are one block here. `since`
+ * is such a position (see selectBlocks).
+ */
+function progressItems(result, sent = new Set(), { since = null } = {}) {
+  const turn = result?.turn;
+  if (!turn) return [];
+  const exactSince = result.exact && since?.offset !== undefined;
+  // Before the prompt is taken in, everything after the paste belongs to the turn before it.
+  if (!exactSince && !turn.entries?.length) return [];
+  const from = exactSince ? -1 : offsetOf(turn.entries[0]);
+  const mark = new Map();
+  for (const e of turn.entries || []) mark.set(e, null);
+  for (const t of turn.later || []) {
+    for (const e of t.entries) mark.set(e, t.human ? LATER_MARK.prompt : t.peer ? LATER_MARK.peer : LATER_MARK.notification);
+  }
+  const answer = answerEntry(turn);
+  const items = [];
+  for (const e of result.entries || []) {
+    const offset = offsetOf(e);
+    if ((result.window > 0 && offset < result.window) || offset < from) continue;
+    const base = { offset, at: e.timestamp || "", time: e[TS] || e.timestamp || "" };
+    if (isPromptInput(e) && isHuman(e)) {
+      if (!sent.has(promptDigest(promptText(e)))) items.push({ ...base, origin: OTHER_PROMPT, text: promptLine(e) });
+      continue;
+    }
+    if (e.type !== "assistant" || e.isSidechain || e.isApiErrorMessage || e === answer) continue;
+    const c = e.message?.content;
+    const texts = typeof c === "string" ? [c] : Array.isArray(c) ? c.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text) : [];
+    const text = texts.map((t) => t.trim()).filter(Boolean).join("\n\n");
+    if (text) items.push({ ...base, origin: mark.has(e) ? mark.get(e) : LATER_MARK.before, text });
+  }
+  return items;
+}
+
+/**
+ * The most one reply carries of blocks, counted as they are rendered in the
+ * reply: each with its time stamp, marks and separator (see renderShown). The
+ * reply's other parts (status and activity lines, notes after the answer, the
+ * final answer itself, the pane, the `since` line) come on top.
+ */
+const MAX_PROGRESS_CHARS = 8000;
+
+/** What starts a block's line in the reply: "[13:00:13] (notification turn, continued) ". */
+function itemHead(i, continued) {
+  const tags = [i.origin, continued ? "continued" : null].filter(Boolean);
+  return `[${(i.at || "").slice(11, 19)}]${tags.length ? ` (${tags.join(", ")})` : ""} `;
+}
+
+/** The blocks as the reply shows them, each after a blank line. */
+function renderShown(shown) {
+  return shown.map((i) => `\n\n${itemHead(i, i.continued)}${i.cut ? `${i.body}…` : i.body}`).join("");
+}
+
+/**
+ * Where block `i` starts for a reply after `since`: 0 for a block wholly
+ * after it, the characters already returned for the block it was cut in, or
+ * null for a block at or before it. With a `since` that did not check out
+ * (`exact` false), the time alone decides: blocks later than it.
+ */
+function blockStart(i, since, { exact = false, sinceTime = null } = {}) {
+  if (!exact) return !sinceTime || i.at > sinceTime ? 0 : null;
+  if (i.offset > since.offset) return 0;
+  return i.offset === since.offset && since.chars > 0 && since.chars < i.text.length ? since.chars : null;
+}
+
+/** Whether entry offset `offset` is at or before `since` (a position that checked out, or a time). */
+const atOrBefore = (offset, time, since, { exact = false, sinceTime = null } = {}) =>
+  exact ? offset <= since.offset : Boolean(sinceTime) && time <= sinceTime;
+
+/** Whether an entry has text after `since`: past it, or the one it cut a block in. */
+const afterSince = (offset, time, since, opts = {}) =>
+  !atOrBefore(offset, time, since, opts) || (Boolean(opts.exact) && offset === since.offset && since.chars > 0);
+
+/**
+ * The blocks after `since`, oldest first, as many as fit in `budget`
+ * characters of rendered text (renderShown). The first one is always given,
+ * cut when it is longer than the whole budget. `rest` is what is left: blocks
+ * and the characters of their text. `last` is the position of the last block
+ * given, which the next `since` points at when the budget cut the blocks.
+ */
+function selectBlocks(items, { since = null, exact = false, sinceTime = null, budget = MAX_PROGRESS_CHARS } = {}) {
+  const fresh = items.map((i) => ({ i, start: blockStart(i, since, { exact, sinceTime }) })).filter((x) => x.start !== null);
+  const shown = [];
+  let used = 0;
+  let last = null;
+  let index = 0;
+  for (; index < fresh.length; index++) {
+    const { i, start } = fresh[index];
+    const body = i.text.slice(start);
+    const overhead = 2 + itemHead(i, start > 0).length;
+    if (used + overhead + body.length <= budget) {
+      shown.push({ ...i, body, continued: start > 0 });
+      used += overhead + body.length;
+      last = { offset: i.offset, time: i.time, chars: 0 };
+      continue;
+    }
+    if (!shown.length) {
+      // Room for the "…" that marks the cut as well.
+      const part = cutText(body, Math.max(1, budget - overhead - 1));
+      shown.push({ ...i, body: part, continued: start > 0, cut: true });
+      last = { offset: i.offset, time: i.time, chars: start + part.length };
+    }
+    break;
+  }
+  const left = fresh.slice(index);
+  if (!left.length) return { shown, last, rest: null };
+  const chars = left.reduce((n, x) => n + x.i.text.length - x.start, 0) - (shown.at(-1)?.cut ? shown.at(-1).body.length : 0);
+  return { shown, last, rest: { blocks: left.length, chars } };
+}
+
+/** "45s", "4m 12s", "1h 3m". */
+function duration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 90) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+const STILL_RUNNING = new Set(["running", "waiting", "awaiting_permission", "dialog"]);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * One line on the prompt's turn: how long it has run (or ran), how many tool
+ * calls the main conversation made in it, and its background agents - while
+ * it runs, the ones it launched and the count the CLI recorded when the turn
+ * before it ended (from the whole transcript; some may have finished since);
+ * once it ended, those running now, when the status says so. Null before the
+ * turn has started. The calls before the window are counted by locate's
+ * index (`tools`: one run per stretch between two inputs, within the turn's
+ * bytes), those in it from its entries.
+ */
+function activityLine(result, now = Date.now()) {
+  const turn = result.turn;
+  if (!turn?.startedAt) return null;
+  const window = result.window > 0 ? result.window : 0;
+  const blocks = turn.entries
+    .filter((e) => e.type === "assistant" && Array.isArray(e.message?.content) && (!window || offsetOf(e) >= window))
+    .flatMap((e) => e.message.content.filter((b) => b?.type === "tool_use"));
+  const from = offsetOf(turn.entries[0]);
+  const to = turn.later?.length ? offsetOf(turn.later[0].entries[0]) : Infinity;
+  const runs = (result.tools || []).filter((r) => r.offset >= from && r.offset < to);
+  const calls = blocks.length + runs.reduce((n, r) => n + r.calls, 0);
+  // A turn another input superseded is over, whatever state the session is in now.
+  const running = !turn.outcome && !turn.superseded && STILL_RUNNING.has(result.state);
+  const last = turn.entries.at(-1)?.timestamp;
+  const took = duration((running ? now : Date.parse(last)) - Date.parse(turn.startedAt));
+  const parts = [running ? `turn running for ${took}` : `turn ran for ${took}`, plural(calls, "tool call")];
+  const activity = result.activity;
+  if (running) {
+    const launched = blocks.filter((b) => AGENT_TOOLS.has(b.name) && (b.background ?? inBackground(b.input))).length +
+      runs.reduce((n, r) => n + r.agents, 0);
+    const before = activity?.agents || 0;
+    parts.push(
+      `background agents: ${launched} launched in this turn` + (before ? `, ${before} running when the turn before it ended` : "")
+    );
+  } else if (isIdle(result.live)) {
+    parts.push("no background agents running");
+  } else if (activity?.state === "background") {
+    parts.push(`${agentsText(activity.agents)} running`);
+  }
+  return `Activity: ${parts.join(" · ")}`;
+}
+
+/**
+ * What a reply adds to the turn's outcome: the activity line, the blocks after
+ * `since` (from the prompt without one), whether the turn's own part (final
+ * answer, command output or error; answerEntry) is given or was returned
+ * before (`answer`: "shown" when it is after `since`, whatever the size limit
+ * cut; "returned" when `since` is before it but says it was returned, with
+ * its "!<offset>" flag; else "before"), where it splits the blocks (`split`),
+ * and the `since` the reply ends with. That one is the position of the last
+ * block given when the size limit cut the blocks, flagged when the answer was
+ * given or returned after it; else the last entry read (blocks or not: a
+ * later call does not read again what this one read); else the `since` that
+ * was passed; else, before anything was read, the time of the send mark, or
+ * FROM_THE_PROMPT without one.
+ */
+function buildProgress(result, { since = null, sent = new Set(), now = result.now ?? Date.now() } = {}) {
+  const opts = { exact: Boolean(result.exact && since?.offset !== undefined), sinceTime: result.sinceTime ?? null };
+  const sel = selectBlocks(progressItems(result, sent, { since }), { since, ...opts });
+  const answer = ANSWER_STATES.has(result.state) ? answerEntry(result.turn) : null;
+  const split = answer ? offsetOf(answer) : null;
+  const answerState = !answer
+    ? null
+    : atOrBefore(split, answer.timestamp || "", since, opts) ? "before" : opts.exact && since.answered === split ? "returned" : "shown";
+  const seen = result.lastSeen;
+  // A `since` inside an entry is passed once that entry was read again whole.
+  // One that did not check out is passed by whatever was read: the read began at the prompt.
+  const seenPast = Boolean(seen) && (!opts.exact || seen.offset > since.offset || (seen.offset === since.offset && since.chars > 0));
+  let next;
+  if (sel.rest) next = sel.last;
+  else if (seenPast) next = { time: seen.time, offset: seen.offset, chars: 0 };
+  else if (since) next = since;
+  else next = { time: result.markAt || FROM_THE_PROMPT };
+  if (answerState && answerState !== "before" && next.offset !== undefined && next.offset < split) next = { ...next, answered: split };
+  return {
+    activity: result.turn ? activityLine(result, now) : null,
+    shown: sel.shown,
+    rest: sel.rest && { ...sel.rest, beforeAnswer: split !== null && sel.last.offset < split },
+    answer: answerState,
+    split,
+    fromSince: Boolean(since),
+    // Cut at the size limit, the reply's `since` is where the next call reads from, whatever was left unread.
+    unread: !sel.rest && Number.isInteger(result.readTo) && Number.isInteger(result.fileEnd) && result.readTo < result.fileEnd
+      ? { read: result.readTo - (result.window ?? 0), total: result.fileEnd - (result.window ?? 0) }
+      : null,
+    capped: Boolean(result.capped),
+    timedOut: Boolean(result.timedOut),
+    since: formatSince(next),
+  };
+}
+
+/** A run of blocks under its heading, or null when there are none. */
+const blockList = (list, where) =>
+  list.length ? `Text from the main conversation ${where} (${plural(list.length, "block")}, times in UTC):${renderShown(list)}` : null;
+
+/** What a reply says it left out: blocks over the size limit, transcript the call's time did not reach, text before the read-back cap. */
+function progressNotices(progress) {
+  const out = [];
+  if (progress.rest) {
+    const { blocks, chars, beforeAnswer } = progress.rest;
+    out.push(
+      `(Cut at the size limit of ${MAX_PROGRESS_CHARS} characters per reply: ${plural(blocks, "more block")}, ` +
+      `${chars} characters of text, ${blocks === 1 ? "is" : "are"} not returned yet. Call get_reply again with \`since\` from the last line of this reply` +
+      (beforeAnswer ? ": it gives the rest, and not the final answer again.)" : ".)")
+    );
+  }
+  if (progress.unread) {
+    out.push(
+      `(This call's time ran out after reading ${progress.unread.read} of the ${progress.unread.total} bytes of transcript after the start of ` +
+      `this reply, so later text is not part of it yet. Call get_reply again with \`since\` from the last line of this reply: it reads on from there.)`
+    );
+  }
+  if (progress.capped) {
+    out.push(
+      `(The point this reply starts from is more than ${LOCAL_SCAN_BYTES / 1048576} MiB back in the transcript, further than a read goes back, ` +
+      `so it starts later: earlier text is left out of it, and is at claude.ai/code.)`
+    );
+  }
+  if (progress.timedOut) {
+    out.push(
+      "(This call's time ran out before its read of the session was done, so this reply holds only what was read before. " +
+      "Call get_reply again with `since` from the last line of this reply.)"
+    );
+  }
+  return out;
+}
+
+/**
+ * The reply of send_prompt / get_reply, from waitForReply's `result` and
+ * buildProgress's `progress`. It opens on the session's status, in
+ * list_sessions' words, gives the activity line and the blocks, and ends on
+ * one line, `since: <position>`, for the next call. The turn's own part
+ * (final answer, command output, error) comes after the blocks before it and
+ * before those of the turns after it.
+ */
+function formatOutcome(id, result, { url, waitedSeconds, notes = [], progress = buildProgress(result) }) {
   const trailer = (result.after || []).map((n) => `\n\n(${n})`).join("");
-  const lead = notes.map((n) => `(${n})\n\n`).join("");
+  const slot = ANSWER_STATES.has(result.state) && progress.split !== null;
+  const split = slot ? progress.split : Infinity;
+  // The answer comes after the blocks before it: when the size limit cut those, a line says so before the answer too.
+  const cutBefore = slot && progress.rest?.beforeAnswer
+    ? `(The size limit cut the blocks before the final answer: ${plural(progress.rest.blocks, "more block")} ` +
+      `${progress.rest.blocks === 1 ? "is" : "are"} not returned yet. To get ${progress.rest.blocks === 1 ? "it" : "them"}, call get_reply again with \`since\` from the last line of this reply.)`
+    : null;
+  const head = [progress.activity, blockList(progress.shown.filter((i) => i.offset < split), progress.fromSince ? "after `since`" : "since the prompt"), cutBefore];
+  const tail = [blockList(progress.shown.filter((i) => i.offset > split), "after the final answer"), ...progressNotices(progress)];
+  const lead =
+    statusLead(id, result.status) +
+    notes.map((n) => `(${n})\n\n`).join("") +
+    (slot ? head : [...head, ...tail]).filter(Boolean).map((p) => `${p}\n\n`).join("");
+  const after = slot ? tail.filter(Boolean).map((p) => `\n\n${p}`).join("") + trailer : trailer;
   const pane = `\n\nPane:\n${paneTail(result.pane || "")}`;
   const link = url ? `\n${url}` : "";
+  const end = (reply) => ({ ...reply, content: [{ type: "text", text: `${reply.content[0].text}\n\nsince: ${progress.since}` }] });
+  const next = "Call `get_reply` again with `since` from the last line of this reply";
+  const before = progress.answer === "before" || progress.answer === "returned";
+  const why = progress.answer === "returned" ? "an earlier reply gave it, as `since` records" : "it is not after `since`";
+  // "Nothing new" is only said when the read reached the end of the transcript.
+  const nothingNew = !progress.shown.length && !progress.rest && !progress.unread && !progress.timedOut;
   switch (result.state) {
     case "done":
-      return ok(`${lead}Reply from session "${id}":\n\n${clip(result.reply)}${trailer}`);
     case "command":
-      return ok(
-        `${lead}Session "${id}" ran ${result.command || "the command"}` +
-        (result.output ? `:\n\n${clip(result.output)}` : ` (no output).`) + trailer
-      );
+      return end(ok(lead + (before
+        ? `The turn in session "${id}" ended, and its final answer was returned before: ${why}.`
+        : result.state === "done"
+          ? `Reply from session "${id}":\n\n${clip(result.reply)}`
+          : `Session "${id}" ran ${result.command || "the command"}` + (result.output ? `:\n\n${clip(result.output)}` : ` (no output).`)
+      ) + after));
     case "interrupted":
-      return ok(`${lead}The turn in session "${id}" was interrupted before it finished, so there is no answer to collect.${trailer}`);
+      return end(ok(`${lead}The turn in session "${id}" was interrupted before it finished, so there is no answer to collect.${after}`));
     case "error":
-      return fail(`${lead}The turn in session "${id}" ended with an error: ${result.text}${trailer}`);
+      return before
+        ? end(ok(`${lead}The turn in session "${id}" ended with an error that was returned before: ${why}, so nothing about it is new.${after}`))
+        : end(fail(`${lead}The turn in session "${id}" ended with an error: ${result.text}${after}`));
     case "ended":
-      return ok(
+      return end(ok(
         `${lead}The turn in session "${id}" ended without a final answer - it was cut short: interrupted ` +
         `(an Esc before it said anything, or a newer prompt), or stopped mid-turn (a server restart, say). ` +
-        `Send a new prompt to carry on.` +
-        (result.partial ? `\n\nThe last thing it said:\n${clip(result.partial)}` : "") + trailer
-      );
+        `Send a new prompt to carry on.${trailer}`
+      ));
     case "nothing":
-      return ok(`${lead}Session "${id}" is idle and has no turn to report yet.`);
+      return end(ok(`${lead}Session "${id}" is idle and has no turn to report yet.`));
     case "waiting":
-      return ok(
+      return end(ok(
         `${lead}Session "${id}" is waiting for input (${result.waitingFor || "dialog open"}): a question, a ` +
         `tool-approval prompt or a dialog is open, and it cannot be answered from here. Answer it at ` +
         `claude.ai/code, or dismiss it with \`interrupt_session\` - a new \`send_prompt\` dismisses it too.` +
         link + pane
-      );
+      ));
     case "awaiting_permission":
-      return ok(
+      return end(ok(
         `${lead}Session "${id}" is waiting for a tool-approval answer, so the turn cannot finish ` +
         `until someone responds. Open it and approve (or start sessions with ` +
         `\`bypass_permissions\` if they should run unattended).` + link + pane
-      );
+      ));
     case "dialog":
-      return fail(`${lead}${dialogMessage(id, result.dialog, { pane: result.pane })}`);
+      return end(fail(`${lead}${dialogMessage(id, result.dialog, { pane: result.pane })}`));
     case "exited":
-      return fail(`${lead}Session "${id}" is no longer running and produced no final answer.${pane}`);
+      return end(fail(`${lead}Session "${id}" is no longer running and produced no final answer.${pane}`));
     default:
-      return ok(
+      return end(ok(
         `${lead}Session "${id}" is still working after ${waitedSeconds}s. ` +
-        `Call \`get_reply\` with the same id to collect the answer when it is done.` + pane
-      );
+        (nothingNew && result.turn?.startedAt
+          ? `The main conversation wrote no text ${progress.fromSince ? "after `since`" : "since the prompt"}. `
+          : "") +
+        `${next} to read on, and to collect the answer when it is done.` + pane
+      ));
   }
 }
 
@@ -2208,8 +3101,54 @@ Usage guidance:
   answered in that turn (a slash command still gets the Esc). \`list_sessions\` shows such a session as "working in the
   background: … main conversation idle and accepting prompts" (or "… waiting
   on them and accepting prompts"). \`get_reply\` returns the answer to the prompt that was
-  sent, and notes the background agents still running and what the turns their
-  notifications opened afterwards said.
+  sent, and notes the background agents still running and how many turns their
+  notifications opened afterwards ("at least" that many, when the reply was
+  cut before the end of the transcript). The text of those turns comes as blocks.
+- Each \`send_prompt\` and \`get_reply\` reply starts with the session status, in
+  the same words as \`list_sessions\`. Then it gives one activity line and the
+  text blocks that the main conversation wrote, each block with its time. These
+  blocks come also while the turn runs. Read them and tell the user about
+  them: a session can ask the user a question in them, in any words, and
+  continue to work. The server does not search the text for any marker: it
+  gives all of it. A prompt that did not come from this server (for example,
+  one that the user typed at claude.ai/code) is one short block. The prompts
+  that you sent are not in the reply. Tool calls, tool results and the text of
+  sub-agents are never in the reply.
+- The last line of each reply is \`since: <position>\`. Keep it, and give it as
+  \`since\` in the next \`get_reply\` for that session: the reply then gives only
+  the blocks after it. The same \`since\` always gives the same blocks, so a
+  repeat call loses nothing and repeats nothing. Without \`since\`, \`get_reply\`
+  gives the blocks since the prompt that the reply answers: the prompt of the
+  last \`send_prompt\`. If no \`send_prompt\` was sent, it is the latest prompt
+  (the prompt that the session started with, or a later prompt from
+  claude.ai/code). Text that a running turn wrote between the send and the
+  moment that it took the prompt in is not in that reply. After the turn ends, the reply always gives the final
+  answer if the final answer is after \`since\`. If it is not after \`since\`, the
+  reply says that the answer was returned before. A turn that ended with an
+  API error is an error reply only if the error is after \`since\`.
+- One reply gives at most 8000 characters of blocks, counted as the reply
+  shows them (time stamps and marks included), oldest first. The status line,
+  the activity line, the notes after the answer and the final answer (cut at
+  24000 characters) come in addition. The final answer comes before the
+  blocks of the turns after it. The final answer comes also when the limit
+  cut the blocks before it: then a line before the final answer tells you,
+  and the next \`get_reply\` with the new \`since\` gives the remaining blocks.
+  That \`since\` ends with \`!\` and a number, which records that the reply
+  gave the final answer, so the next reply does not give it again. Always
+  give the \`since\` value exactly as the reply shows it. When the reply says
+  that more blocks are left, or that the time ran out, call \`get_reply\` again
+  with the new \`since\` and \`wait_seconds: 0\`.
+  A session that was started with a \`prompt\` and then got a later prompt at
+  claude.ai/code, with no \`send_prompt\` in between, gives the answer to that
+  latest prompt.
+- To watch a working session for a question, call \`get_reply\` with
+  \`wait_seconds: 0\` and the last \`since\` again and again. A call with a
+  larger \`wait_seconds\` waits that long, and does not return early when new
+  text appears. One \`send_prompt\` or \`get_reply\` call takes at most 155
+  seconds: 150 seconds for a resume, the wait and the reading of the
+  transcript together, and up to 5 seconds more for the last read. Only a
+  resume or an Esc that takes more than 150 seconds itself makes a call
+  longer. claude.ai cuts a tool call that takes longer than about 170 seconds.
 - To stop without sending anything, use \`interrupt_session\`: it stops the
   main conversation's turn and its background agents (and the shells they
   started), and leaves the main conversation's background shells running.
@@ -2305,7 +3244,7 @@ function createMcpServer() {
           `Session started: ${id}\n` +
           `Project: ${rel}  ·  mode: conversational` +
           (bypass_permissions ? `  ·  bypass: on` : "") + `\n` +
-          (task ? `Running: ${task.length > 120 ? `${task.slice(0, 117)}...` : task}\n` : "") +
+          (task ? `Running: ${task.length > 120 ? `${cutText(task, 117)}...` : task}\n` : "") +
           (result.url ? `Session URL: ${result.url}\n` : "") +
           `\nIt should now appear in the session list at https://claude.ai/code` +
           `\nYou can also drive it from here: \`send_prompt\` with id "${id}"` +
@@ -2327,33 +3266,42 @@ function createMcpServer() {
       "Background agents do not stand in the way: while only they run, the prompt goes straight in and they keep running; a turn their notification opened gets no Esc, and the prompt is answered there or in a turn of its own right after; " +
       "neither does a turn waiting on them (Claude Code's Yield): the prompt ends the wait, and is normally answered in that turn (a slash command still gets the Esc). " +
       "Long turns do not block: if the answer is not ready within `wait_seconds`, the call returns and `get_reply` collects it afterwards. " +
+      "One call takes at most 155 seconds: 150 seconds for a resume, the Esc, the wait and the reading of the transcript together, and up to 5 seconds more for the last read. Only a resume or an Esc that takes more than 150 seconds itself makes a call longer. claude.ai cuts a tool call that takes longer than about 170 seconds. " +
+      "The reply has the same form as the reply of `get_reply`: the session status first (the same words as `list_sessions`), then one activity line and the text blocks that the main conversation wrote after the prompt, each block with its time. Read these blocks: the session can ask a question in them and continue to work. " +
+      "The last line of the reply is `since: <position>`. To read on, give this value as `since` to `get_reply`. " +
       "Works on every session `start_session` opens (only a legacy Remote Control server cannot take prompts). Use `list_sessions` to find the id.",
     {
       id: z.string().describe("Full session id from start_session / list_sessions (e.g. 'my-project-a1b2c3')"),
       prompt: z.string().describe("What to ask the session. Slash commands work too. Multi-line text is fine — it is pasted, not typed."),
-      wait_seconds: z.number().optional().describe("How long to wait for the final answer before returning (default 90, max 240). The session keeps working either way; collect the answer later with get_reply."),
+      wait_seconds: z.number().optional().describe("How long to wait for the final answer before returning (default 90, max 150). The session keeps working either way; collect the answer later with get_reply."),
     },
     async ({ id, prompt, wait_seconds }) => {
+      // Every reply ends on a `since`: the time of the send mark when there is one, else one that reads from the prompt.
+      let markAt = null;
+      const failing = (message) => fail(`${message}\n\nsince: ${markAt || FROM_THE_PROMPT}`);
       try {
         validateId(id);
         const text = (prompt || "").trim();
-        if (!text) return fail("prompt is empty.");
-        const waitSeconds = Math.min(Math.max(wait_seconds ?? 90, 0), 240);
+        if (!text) return failing("prompt is empty.");
+        const startedAt = Date.now();
         const S = await stateDir();
 
         const opened = await openConversation(S, id);
-        if (opened.error) return fail(opened.error);
+        markAt = opened.markAt || opened.state?.pending?.at || null;
+        if (opened.error) return failing(statusLead(id, opened.status) + opened.error);
         const { state } = opened;
+        // Every reply from here on opens on the session's status, as list_sessions words it.
+        const lead = () => statusLead(id, sessionStatus(state));
         const notes = [];
         if (opened.resumed) {
           notes.push("the session was not running, so it was resumed first");
           if (!state.live) {
-            return fail(`Session "${id}" was resumed but is still starting up. Send the prompt again in a few seconds.`);
+            return failing(`${lead()}Session "${id}" was resumed but is still starting up. Send the prompt again in a few seconds.`);
           }
           // Whatever dialog a session opens on at startup is not one to wave away.
           if (state.live.status === "waiting") {
-            return fail(
-              `Session "${id}" was resumed, but opened on a dialog (${state.live.waitingFor}) that has to be ` +
+            return failing(
+              `${lead()}Session "${id}" was resumed, but opened on a dialog (${state.live.waitingFor}) that has to be ` +
               `answered first.${state.url ? `\n${state.url}` : ""}\n\nPane:\n${paneTail(state.pane)}`
             );
           }
@@ -2376,7 +3324,7 @@ function createMcpServer() {
         if (stillRunning(state, { takers: false, slash })) {
           const r = await interruptTurn(S, id, state, { takers: false, slash });
           if (!r.done) {
-            return fail(`Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(r.state.pane)}`);
+            return failing(`${statusLead(id, sessionStatus(r.state))}Session "${id}" is still busy after pressing Esc, so the prompt was not sent.\n\nPane:\n${paneTail(r.state.pane)}`);
           }
           notes.push(`the ${activity.state === "waiting" ? "open dialog was dismissed" : "turn that was still running was interrupted"} first`);
           const after = r.state.activity;
@@ -2395,18 +3343,18 @@ function createMcpServer() {
           notes.push(`${agentsText(activity.agents)} running in the background; the main conversation was free and took the prompt`);
         } else if (!state.live && startupDialog(state.pane)) {
           // The Enter that submits a prompt would answer it - on the trust dialog, with "No, exit".
-          return fail(dialogMessage(id, startupDialog(state.pane), { pane: state.pane }));
+          return failing(lead() + dialogMessage(id, startupDialog(state.pane), { pane: state.pane }));
         } else if (!state.live && PERMISSION_RE.test(state.pane)) {
           // No status file to go by: at least do not answer an approval prompt by accident.
-          return fail(
-            `Session "${id}" is waiting for a tool-approval answer and cannot accept a prompt until ` +
+          return failing(
+            `${lead()}Session "${id}" is waiting for a tool-approval answer and cannot accept a prompt until ` +
             `someone responds.${state.url ? `\n${state.url}` : ""}\n\nPane:\n${paneTail(state.pane)}`
           );
         }
 
         const sid = state.live?.sessionId || metaSessionId(state.meta);
         if (!sid) {
-          return fail(`Session "${id}" has no recorded conversation id, so its reply cannot be located. Start a new session to use send_prompt.`);
+          return failing(`${lead()}Session "${id}" has no recorded conversation id, so its reply cannot be located. Start a new session to use send_prompt.`);
         }
 
         // Paste rather than type: `send-keys` would turn every newline in a
@@ -2424,13 +3372,15 @@ function createMcpServer() {
         // a container clock a few seconds ahead of the dev server would put the
         // mark in their future — so the reply would never be recognised.
         // The transcript is also measured here, before the paste, so the poll
-        // can start reading exactly where the new turn begins.
+        // can start reading exactly where the new turn begins. The prompt goes
+        // into the log of prompts sent, which replies leave out.
+        const log = `${S}/${id}.sent`;
         const s = await sshExec(
-          // Milliseconds where `date` has %N (GNU); whole seconds elsewhere.
-          `SENT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ); case "$SENT" in *N*) SENT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z) ;; esac; ` +
+          SEND_MARK +
           `SID=${sid}; ` + transcriptLookup(S, id) +
-          `FROM=0; [ -n "$TR" ] && FROM=$(wc -l < "$TR" 2>/dev/null || echo 0); ` +
-          `printf '%s %s %s' "$SENT" "$FROM" "$SID" > ${S}/${id}.pending; ` +
+          `FROM=0; [ -n "$TR" ] && FROM=$(stat -c %s "$TR" 2>/dev/null || echo 0); ` +
+          `printf '%s b%s %s' "$SENT" "$FROM" "$SID" > ${S}/${id}.pending; ` +
+          `{ tail -n ${SENT_LOG_LINES - 1} ${log} 2>/dev/null; printf '%s %s\\n' "$SENT" ${promptDigest(text)}; } > ${log}.tmp && mv -f ${log}.tmp ${log}; ` +
           `${remoteWrite(`${S}/${id}.send`, text)} && ` +
           `tmux load-buffer -b rcbuf-${id} ${S}/${id}.send && ` +
           `tmux paste-buffer -d -p -b rcbuf-${id} -t rc-${id} && ` +
@@ -2439,18 +3389,22 @@ function createMcpServer() {
         );
         const sent = s.stdout.match(/__SENT__(\S+) (\d+)/);
         if (!sent) {
-          return fail(`Failed to send the prompt to session "${id}" (exit ${s.code}).\n${s.stdout}\n${s.stderr}`.trim());
+          return failing(`${lead()}Failed to send the prompt to session "${id}" (exit ${s.code}).\n${s.stdout}\n${s.stderr}`.trim());
         }
-        const [, sentAt, fromLine] = sent;
+        const [, sentAt, fromByte] = sent;
+        markAt = sentAt;
 
-        const result = await waitForReply(S, id, state.meta, sentAt, {
-          timeoutMs: waitSeconds * 1000,
-          fromLine: Number(fromLine),
-          sid,
+        // The wait and the reading of the transcript share what is left of the call's budget.
+        const { timeoutMs, budgetEnd } = waitBudget(wait_seconds ?? 90, startedAt);
+        const sentNow = new Set([...state.sent, promptDigest(text)]);
+        const result = await waitForReply(S, id, state.meta, {
+          timeoutMs, budgetEnd, sid, url: state.url, mark: { at: sentAt, offset: Number(fromByte), sid }, sent: sentNow,
         });
-        return formatOutcome(id, result, { url: state.url, waitedSeconds: waitSeconds, notes });
+        result.status ||= sessionStatus(state);
+        const progress = buildProgress(result, { sent: sentNow });
+        return formatOutcome(id, result, { url: state.url, waitedSeconds: Math.round(timeoutMs / 1000), notes, progress });
       } catch (err) {
-        return fail(`send_prompt error: ${err.message}`);
+        return failing(`send_prompt error: ${err.message}`);
       }
     }
   );
@@ -2460,35 +3414,57 @@ function createMcpServer() {
     "Collect the final answer from a Claude Code session on the remote server — the reply to the last `send_prompt`, or to the initial `prompt` a session was started with. " +
       "Use when a previous call reported the session was still working, or when the user asks 'is it done?', 'what did it say?', 'check on that session'. " +
       "Resumes the session first if it is not running. Waits up to `wait_seconds` for a turn that is still in progress, and reports if the session is instead waiting on a question, approval prompt or dialog, or if its turn was cut short. " +
-      "The answer is always the one to the prompt that was sent, even when background agents' notifications opened turns after it; a note says how many background agents are still running and what the last of those turns said.",
+      "The answer is always the one to the prompt that was sent, even when background agents' notifications opened turns after it; a note says how many background agents are still running and how many of those turns ran (\"at least\" that many, when the reply was cut before the end of the transcript). " +
+      "The reply starts with the session status, in the same words as `list_sessions`. Then it gives one activity line (turn duration, tool calls, background agents) and the text blocks that the main conversation wrote after `since`, each block with its time. " +
+      "These blocks come also while the turn runs. Read them: the session can ask a question or report progress in them and continue to work. A block from a turn that a notification opened has the mark 'notification turn', and a block from a turn that another agent's message opened has the mark 'message from another agent'. The endings of these turns are blocks too. " +
+      "A prompt that did not come from this server (for example, a prompt that the user typed at claude.ai/code) is one short block with the mark 'prompt from claude.ai/code or the terminal'. The prompts that you sent through this server are not in the reply. Tool calls, tool results and the text of sub-agents are never in the reply. " +
+      "The last line of each reply is `since: <position>`. Give this value as `since` in the next `get_reply`: that call gives only the blocks after it. The same call with the same `since` gives the same blocks. Without `since`, the reply gives the blocks since the prompt that it answers: the prompt of the last `send_prompt`, or, if no `send_prompt` was sent, the latest prompt. " +
+      "To watch a working session for a question, call `get_reply` with `wait_seconds: 0` and the last `since` again and again. A call with a larger `wait_seconds` waits that long, and does not return early when new text appears. " +
+      "One reply gives at most 8000 characters of blocks, counted as the reply shows them (time stamps and marks included), oldest first. The status line, the activity line, the notes after the answer and the final answer (cut at 24000 characters) come in addition. If more blocks are left, the reply says how many, and the next `get_reply` with the new `since` gives them. " +
+      "One call takes at most 155 seconds: 150 seconds for a resume, the wait and the reading of the transcript together, and up to 5 seconds more for the last read. Only a resume that takes more than 150 seconds itself makes a call longer. claude.ai cuts a tool call that takes longer than about 170 seconds. If the reply says that the time ran out, call `get_reply` again with the new `since`. " +
+      "If a session was started with a `prompt` and the user then typed a later prompt at claude.ai/code, with no `send_prompt` in between, the answer is the one to that latest prompt. " +
+      "After the turn ends, a reply with a `since` before the final answer always gives the final answer, also when the size limit cut the blocks before it: then a line before the final answer tells you, and the next `get_reply` with the new `since` gives the remaining blocks. That `since` ends with `!` and a number, which records that the final answer was given, so the next reply does not give it again. Give the `since` value exactly as the reply shows it. The final answer comes before the blocks of the turns after it. " +
+      "A reply with a `since` at or after the final answer says that the answer was returned before. A turn that ended with an API error gives an error reply only if the error is after `since`.",
     {
       id: z.string().describe("Full session id from start_session / list_sessions (e.g. 'my-project-a1b2c3')"),
-      wait_seconds: z.number().optional().describe("How long to wait if the session is still working (default 90, max 240). Pass 0 to check without waiting."),
+      wait_seconds: z.number().optional().describe("How long to wait if the session is still working (default 90, max 150). Pass 0 to check without waiting. A call always waits the full time: it does not return early when new text appears."),
+      since: z.string().optional().describe("The value of the `since:` line at the end of the last reply of `send_prompt` or `get_reply` for this session, exactly as it is, for example '2026-11-28T13:00:13.343Z@1933' or '2026-11-28T13:00:13.343Z@1933!5120'. The reply then gives only the blocks after it. A time alone (UTC, ISO 8601) also works: the reply then reads from the prompt that it answers, and gives the blocks after that prompt that are later than that time. Omit it to get the blocks since the prompt that the reply answers."),
     },
-    async ({ id, wait_seconds }) => {
+    async ({ id, wait_seconds, since }) => {
+      // Every reply ends on a `since`: the one given, else the time of the send mark, else one that reads from the prompt.
+      const after = since === undefined || since === "" ? null : parseSince(since);
+      let markAt = null;
+      const failing = (message) => fail(`${message}\n\nsince: ${after ? formatSince(after) : markAt || FROM_THE_PROMPT}`);
       try {
         validateId(id);
-        const waitSeconds = Math.min(Math.max(wait_seconds ?? 90, 0), 240);
+        const startedAt = Date.now();
+        if (since !== undefined && since !== "" && !after) {
+          return failing(`since must be the value of the \`since:\` line of an earlier reply (for example 2026-11-28T13:00:13.343Z@1933), or a UTC time; got "${String(since).slice(0, 80)}".`);
+        }
         const S = await stateDir();
 
         const opened = await openConversation(S, id);
-        if (opened.error) return fail(opened.error);
+        markAt = opened.markAt || opened.state?.pending?.at || null;
+        if (opened.error) return failing(statusLead(id, opened.status) + opened.error);
         const { state } = opened;
         const sid = state.live?.sessionId || metaSessionId(state.meta);
-        if (!sid) return fail(`Session "${id}" has no recorded conversation id, so its reply cannot be located.`);
+        if (!sid) return failing(`${statusLead(id, sessionStatus(state))}Session "${id}" has no recorded conversation id, so its reply cannot be located.`);
 
         // No pending marker means nothing was sent through send_prompt, so the
         // turn of interest is whatever the session ran last — typically the
-        // prompt it was started with.
-        // The reply is read from where its turn started, however much the
-        // session did after it, as long as it is still in that conversation.
-        const pending = state.pending;
-        const fromLine = pending?.sid === sid ? pending.fromLine : null;
-        const result = await waitForReply(S, id, state.meta, pending?.at || null, { timeoutMs: waitSeconds * 1000, fromLine, sid });
+        // prompt it was started with. The reply is read from where its turn
+        // started (or from `since`), as long as it is still in that conversation.
+        const mark = state.pending?.sid === sid ? state.pending : null;
+        markAt = mark?.at || null;
+        // The wait and the reading of the transcript share what is left of the call's budget.
+        const { timeoutMs, budgetEnd } = waitBudget(wait_seconds ?? 90, startedAt);
+        const result = await waitForReply(S, id, state.meta, { timeoutMs, budgetEnd, sid, url: state.url, mark, since: after, sent: state.sent });
+        result.status ||= sessionStatus(state);
         const notes = opened.resumed ? ["the session was not running, so it was resumed first"] : [];
-        return formatOutcome(id, result, { url: state.url, waitedSeconds: waitSeconds, notes });
+        const progress = buildProgress(result, { since: after, sent: state.sent });
+        return formatOutcome(id, result, { url: state.url, waitedSeconds: Math.round(timeoutMs / 1000), notes, progress });
       } catch (err) {
-        return fail(`get_reply error: ${err.message}`);
+        return failing(`get_reply error: ${err.message}`);
       }
     }
   );
@@ -2661,7 +3637,9 @@ function createMcpServer() {
         // A busy session may be busy only with background agents: what its
         // main conversation is doing is read for those alone.
         const { nonce, section } = sectionMarker();
+        // The dev server's clock: the times it shows (a status change, a transcript's last write) are its own.
         const remote =
+          `echo "NOW $(date -u +%s%3N)"; ` +
           `for f in ${S}/*.meta; do [ -f "$f" ] || continue; id=$(basename "$f" .meta); ` +
           `m=$(base64 < "$f" | tr -d '\\n'); u=$(cat ${S}/"$id".url 2>/dev/null); ` +
           `if tmux has-session -t "rc-$id" 2>/dev/null; then ` +
@@ -2676,6 +3654,7 @@ function createMcpServer() {
           `echo "OFF $id \${sid:--} \${t:-0} $m \${u:--}"; fi; done; ` +
           `tmux list-sessions -F '#{session_name}' 2>/dev/null | sed -n 's/^rc-/TMUX /p'`;
         const r = await sshExec(remote);
+        const now = remoteNow(r.stdout.match(/^NOW (\d+)$/m)?.[1]);
 
         const sessions = [];
         const known = new Set();
@@ -2713,7 +3692,7 @@ function createMcpServer() {
             // could not read is kept rather than taken for a dead one.
             const searched = sid === metaSessionId(meta);
             const recordUrl = url !== "-" ? url : null;
-            const action = expiryAction({ meta, searched, lastActive, url: recordUrl, now: Date.now(), retentionMs });
+            const action = expiryAction({ meta, searched, lastActive, url: recordUrl, now, retentionMs });
             if (action === "forget") {
               stale.push(id);
               continue;
@@ -2741,15 +3720,7 @@ function createMcpServer() {
         const body = sessions
           .map((s) => {
             const kind = s.meta?.mode === "session" ? "conversational" : s.meta?.mode === "server" ? "legacy remote-control server" : "no metadata";
-            const idle = s.lastActive ? ` (last active ${ago(s.lastActive)} ago)` : "";
-            const state = s.expiring
-              ? `not active for more than ${SESSION_RETENTION_DAYS} days${idle}: being closed for good (archived at claude.ai/code first)`
-              : s.flagged
-                ? `not running${idle}, NOT archived at claude.ai/code (${flagReason(s.meta)}). ` +
-                  `Archive it by hand${s.url ? " at the URL below" : " at https://claude.ai/code"}; stop_session removes it from this list`
-                : s.running
-                  ? (s.meta?.mode === "session" ? liveStatusText(s.live, s.dialog, Date.now(), s.activity) : "running")
-                  : `${s.meta?.archivedAt ? "disconnected (archived at claude.ai/code)" : "not running"}${idle}, resumable`;
+            const state = statusWords(s, now, { urlBelow: true });
             return `• ${s.id}  -  ${kind} · ${state}${s.url ? `\n    ${s.url}` : ""}`;
           })
           .join("\n");
@@ -3014,4 +3985,8 @@ export {
   parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
   stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
   waitForReply, setExecForTests, parseYield, waitingInYield,
+  compactEntry, progressItems, selectBlocks, buildProgress, activityLine, duration, awkEntries, awkRange, locate,
+  parseSince, formatSince, FROM_THE_PROMPT, promptKey, promptDigest, sentDigests, OFF, TS,
+  renderShown, cutText, clip, waitBudget, stoppedStatusText, stoppedStatus, statusWords, pollTimeout, createMcpServer,
+  MAX_PROGRESS_CHARS, MAX_CALL_MS, MAX_REPLY_CHARS, POLL_GRACE_MS, POLL_TIMEOUT_MS, MAX_READ_BYTES, BIG_LINE_BYTES, LOCAL_SCAN_BYTES,
 };

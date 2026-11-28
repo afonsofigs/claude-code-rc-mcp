@@ -1,18 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import {
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The handler tests below run the tools against a fake dev server in this
+// directory. The server reads these two settings when it loads, so they are
+// set before it is imported.
+const HROOT = mkdtempSync(join(tmpdir(), "rc-mcp-handlers-"));
+process.env.REMOTE_STATE_DIR = join(HROOT, "state");
+process.env.PROJECTS_BASE_DIR = join(HROOT, "projects");
+
+const {
   parseLive, parseJsonl, turnAfter, startupDialog, TRUST_YES_SELECTED_RE, trustedBy,
   archiveOutcome, serverArchiveOutcome, bridgeConnected, archiveLine, formatOutcome,
   expiryAction, flagReason, ago, liveStatusText,
   parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
   stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
-  waitForReply, setExecForTests, parseYield, waitingInYield,
-} from "../server.js";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+  waitForReply, setExecForTests, parseYield, waitingInYield, OFF, MAX_READ_BYTES,
+} = await import("../server.js");
+
+test.after(() => rmSync(HROOT, { recursive: true, force: true }));
 
 const fixture = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), "utf-8");
 const textOf = (result) => result.content.map((c) => c.text).join("\n");
@@ -409,11 +419,13 @@ test("a prompt with no ending, followed by another, was cut short", () => {
   assert.equal(turn.superseded, true);
 });
 
-test("after the answer: background agents still running, and what the last notification turn said", () => {
+test("after the answer: background agents still running, and how many notification turns ran, by their mark", () => {
   const turn = turnAfter(TRANSCRIPT, "2026-11-27T17:45:25.000Z");
   const notes = afterNotes(turn, { state: "background", agents: 2 });
   assert.match(notes[0], /^2 background agents still running/);
-  assert.match(notes[1], /turns opened by background-agent notifications ran; the last one ended with:\nN-DONE$/);
+  assert.match(notes[1], /turns opened by background-agent notifications ran; their text, ending included, comes as blocks marked "\(notification turn\)"\.$/);
+  // The endings themselves are blocks: the note never quotes one.
+  assert.doesNotMatch(notes.join("\n"), /N-DONE/);
   assert.match(afterNotes({ later: [] }, { state: "turn", notification: true, agents: 0 })[0], /notification is running/);
   assert.deepEqual(afterNotes({ later: [] }, { state: "idle", agents: 0 }), []);
   const text = textOf(formatOutcome("s-1", { state: "done", reply: "C-DONE", after: notes }, { waitedSeconds: 30 }));
@@ -545,23 +557,27 @@ test("later prompts from other clients are mentioned after the answer", () => {
     prompt("theirs", "2026-10-10T10:00:05.000Z"), answer("A2", "2026-10-10T10:00:06.000Z"),
   ], "2026-10-10T10:00:00.000Z");
   assert.equal(turn.outcome.reply, "A1");
-  assert.match(afterNotes(turn, { state: "idle", agents: 0 })[0], /^A later prompt .* ran after this one; the latest answer:\nA2$/);
+  assert.equal(afterNotes(turn, { state: "idle", agents: 0 })[0],
+    'A later prompt ran after this one; it comes as a block marked "(prompt from claude.ai/code or the terminal)" when it did not ' +
+    'come from this server, and the text of its turn as blocks marked "(later prompt)".');
 });
 
-test("a page of transcript moves the cursor forward only, and past a line too big for a page", () => {
-  const line = (n, e) => `${n} ${JSON.stringify(e)}`;
-  const page = readPage("10 13 20", [line(11, { a: 1 }), line(12, { b: 2 }), line(13, { c: 3 })].join("\n") + "\n");
-  assert.equal(page.entries.length, 3);
-  assert.equal(page.cursor, 13);
+test("a page of transcript moves forward only: to its end, or to the start of a line not whole yet, or past a line longer than a page", () => {
+  const line = (n, e) => `${n} 2026-10-10T10:00:00.000Z ${JSON.stringify(e)}`;
+  const page = readPage("10 40 50", [line(10, { a: 1 }), line(20, { b: 2 }), line(30, { c: 3 }), "@END 40 30"].join("\n") + "\n");
+  assert.deepEqual(page.entries.map((e) => e[OFF]), [10, 20, 30]);
+  assert.equal(page.next, 40);
   assert.equal(page.more, true);
-  assert.equal(readPage("10 20 20", "").cursor, 20);
+  // Nothing to read.
+  assert.equal(readPage("50 50 50", "").next, 50);
   // The transcript was not found this time, or shrank: nothing moves.
   assert.equal(readPage("10 10 0", ""), null);
-  // Cut by the byte cap: the cursor stops at the last whole line.
-  const big = "x".repeat(8 * 1024 * 1024);
-  const cut = readPage("10 13 20", `${line(11, { a: 1 })}\n12 {"b":"${big}`);
-  assert.equal(cut.cursor, 11);
-  assert.equal(readPage("10 13 20", `11 {"b":"${big}`).cursor, 11);
+  // The last line has no newline yet (awk counted one more byte than the range had): it is read again.
+  const partial = readPage("10 40 40", [line(10, { a: 1 }), `20 - {"b":`, "@END 41 20"].join("\n"));
+  assert.deepEqual([partial.next, partial.entries.length], [20, 1]);
+  // A single line longer than a whole page is skipped, page by page.
+  const huge = readPage(`0 ${MAX_READ_BYTES} ${MAX_READ_BYTES * 3}`, `0 - {"x":"\n@END ${MAX_READ_BYTES + 1} 0`);
+  assert.deepEqual([huge.next, huge.skip], [MAX_READ_BYTES, true]);
 });
 
 test("an unknown turn tag from a newer CLI is taken for a prompt", () => {
@@ -622,11 +638,12 @@ test("the remote fragment finds the debug log's turn line and the transcript's t
   }
 });
 
-test("the pending mark: time, transcript line and conversation, or the time alone from older records", () => {
-  assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z 512 2f8bd080-2260-4185-95b2-c821808e7915"), {
-    at: "2026-11-27T17:45:25.000Z", fromLine: 512, sid: "2f8bd080-2260-4185-95b2-c821808e7915",
-  });
-  assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z\n"), { at: "2026-11-27T17:45:25.000Z", fromLine: null, sid: null });
+test("the pending mark: time, transcript size in bytes and conversation; a 1.5.1 record's line count; or the bare time", () => {
+  const sid = "2f8bd080-2260-4185-95b2-c821808e7915";
+  assert.deepEqual(parsePending(`2026-11-27T17:45:25.000Z b51234 ${sid}`), { at: "2026-11-27T17:45:25.000Z", offset: 51234, lines: null, sid });
+  assert.deepEqual(parsePending(`2026-11-27T17:45:25.000Z b0 ${sid} launch`), { at: "2026-11-27T17:45:25.000Z", offset: 0, lines: null, sid, launch: true });
+  assert.deepEqual(parsePending(`2026-11-27T17:45:25.000Z 512 ${sid}`), { at: "2026-11-27T17:45:25.000Z", offset: null, lines: 512, sid });
+  assert.deepEqual(parsePending("2026-11-27T17:45:25.000Z\n"), { at: "2026-11-27T17:45:25.000Z", offset: null, lines: null, sid: null });
   assert.equal(parsePending(""), null);
 });
 
@@ -649,7 +666,7 @@ async function withFakeServer(transcriptLines, status, run, sid = "2f8bd080-2260
     }
   });
   try {
-    return await run({ S, sid });
+    return await run({ S, sid, transcript: join(root, "claude", "projects", "-p", `${sid}.jsonl`) });
   } finally {
     setExecForTests(null);
     rmSync(root, { recursive: true, force: true });
@@ -668,7 +685,7 @@ test("get_reply reads a long turn to its end before judging it, from the paste l
   // Idle since after the turn started: judged on the first page alone, that read as cut short.
   const status = { status: "idle", statusUpdatedAt: Date.parse(at(4)) };
   const result = await withFakeServer(lines, status, ({ S, sid }) =>
-    waitForReply(S, "s-1", { mode: "session", sessionId: sid }, at(0), { timeoutMs: 0, fromLine: 0, sid }));
+    waitForReply(S, "s-1", { mode: "session", sessionId: sid }, { timeoutMs: 0, sid, mark: { at: at(0), offset: 0 } }));
   assert.equal(result.state, "done");
   assert.equal(result.reply, "FINAL");
 });
@@ -828,7 +845,7 @@ test("get_reply notes a wait that opened after the answer", async () => {
       "2026-11-27T19:50:00.000Z [DEBUG] [engine] turn 2 start",
       "2026-11-27T19:50:01.000Z [INFO] [Stall] tool_dispatch_start tool=Yield toolUseId=toolu_later permissionDecisionMs=0",
     ].join("\n") + "\n");
-    return waitForReply(S, "s-1", { mode: "session", sessionId: sid }, DURING, { timeoutMs: 0, fromLine: 0, sid });
+    return waitForReply(S, "s-1", { mode: "session", sessionId: sid }, { timeoutMs: 0, sid, mark: { at: DURING, offset: 0 } });
   }, Y_SID);
   assert.equal(result.reply, "DURING-YIELD");
   assert.ok(result.after.some((n) => /now waiting on its background work/.test(n)), result.after.join(" | "));

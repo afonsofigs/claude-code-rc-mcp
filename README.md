@@ -36,6 +36,7 @@ The Remote Control connection itself is **outbound-only** (the server connects t
 
 - **9 tools**: `start_session`, `send_prompt`, `get_reply`, `interrupt_session`, `resume_session`, `list_sessions`, `disconnect_session`, `stop_session`, `list_projects`
 - **Two-way**: prompt a session that is already running and get its final answer back, without leaving the chat
+- **Progress while it works**: what the session writes mid-turn (a question, a finding) comes back before the turn ends; the client keeps its read position as `since`, so a repeat call loses and repeats nothing
 - **Resumable**: sessions that stopped (dev server restart, crash, `disconnect_session`) are listed and picked up again with their full conversation, under the same id and URL
 - **Closed means archived**: `stop_session` and `disconnect_session` end the process cleanly, so claude.ai/code archives the session, and report the archive as Claude Code itself logged it
 - **Session system prompt**: `APPEND_SYSTEM_PROMPT` adds house rules to every conversational session, e.g. "never use interactive widgets"
@@ -83,9 +84,9 @@ Sends a follow-up prompt to a conversational session, and returns its **final an
 |-----------|------|----------|-------------|
 | `id` | string | Yes | Full session id from `start_session` / `list_sessions` |
 | `prompt` | string | Yes | What to ask. Slash commands and multi-line text both work |
-| `wait_seconds` | number | No | How long to wait for the answer before returning (default `90`, max `240`) |
+| `wait_seconds` | number | No | How long to wait for the answer before returning (default `90`, max `150`) |
 
-The prompt is typed into the live conversation, so the session keeps its full context and the exchange stays visible at claude.ai/code. Turns that outlast `wait_seconds` are not lost — the call returns "still working" and [`get_reply`](#get_reply) collects the answer afterwards.
+The prompt is typed into the live conversation, so the session keeps its full context and the exchange stays visible at claude.ai/code. Turns that outlast `wait_seconds` are not lost: the call returns "still working", with what the session [wrote so far](#what-the-session-writes-while-it-works), and [`get_reply`](#get_reply) collects the answer afterwards, from the `since` this reply ends on. The reply has the same form as `get_reply`'s. One call has 150 seconds, from its start, for a resume, the Esc before the prompt, the wait and the reading of the transcript together, because claude.ai cuts a tool call after about 170 seconds and the reply of a cut call is lost. No read of the transcript starts after those 150 seconds, and each has an SSH timeout of at most the time left plus 5 seconds, so a call ends within 155 seconds. Only a resume or an Esc that alone takes longer than 150 seconds (each of their steps has a timeout of its own) makes a call longer; it then ends right after them.
 
 Two things happen first when needed:
 
@@ -106,13 +107,63 @@ Every session `start_session` opens accepts it. Against a legacy Remote Control 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | Yes | Full session id |
-| `wait_seconds` | number | No | How long to wait if the turn is still running (default `90`, max `240`, `0` to peek) |
+| `wait_seconds` | number | No | How long to wait if the turn is still running (default `90`, max `150`, `0` to peek). The call always waits the full time: it does not return early when new text appears |
+| `since` | string | No | The value of the `since:` line the last reply ended on. The reply then gives only what came after it. A UTC time alone also works: the blocks after the prompt that are later than it. Without it, the reply gives everything since the prompt it answers |
 
 Collects the final answer of the session's current turn: the reply to the last `send_prompt`, or - if no prompt was ever sent through the MCP - the reply to the `prompt` the session was started with. That second case is the useful one for *"start a session on X and run the tests"*: come back later and read the result. A session that is not running is resumed first.
 
 Besides an answer, it can report that the turn ran a slash command (with the command's output, e.g. `/compact`), was interrupted, ended with an API error, was cut short (an Esc before any output, a newer prompt, or the session stopped mid-turn, e.g. a server restart), or is waiting on a question, approval prompt or dialog.
 
-The answer is the one to the prompt that was sent, even when background agents' notifications opened turns after it. Those come as notes after the answer: how many background agents are still running, if notification turns ran since, what the last one said, and if later prompts ran (typed at claude.ai/code, say), what the latest one got. The transcript is read from the line where that prompt went in, in pages of at most 3,000 lines and 8 MB, until that prompt's turn has ended.
+The answer is the one to the prompt that was sent, even when background agents' notifications opened turns after it. Their text comes as blocks of the reply, and a note after the answer says how many background agents are still running and how many later turns ran. `start_session` with a `prompt` records where its transcript starts, as `send_prompt` does. If you then type a later prompt at claude.ai/code and no `send_prompt` follows, the reply answers that latest prompt, as it does for a session with no record of a prompt at all; that latest prompt is found by reading the transcript back from its end.
+
+#### What the session writes while it works
+
+A turn can run for an hour, and the session can write a question or a finding in the middle of it and carry on. So every reply of `get_reply` and `send_prompt` gives what the main conversation wrote, before the outcome. The server looks for no marker word in this text (the example below uses `NEEDS DECISION:` only because the prompt that started the session asked for it): it returns all of it.
+
+```
+Session "my-project-a1b2c3" status: working
+
+Activity: turn running for 4m 12s · 37 tool calls · background agents: 1 launched in this turn
+
+Text from the main conversation after `since` (2 blocks, times in UTC):
+
+[12:04:39] The failing test comes from the date parser.
+
+[12:06:11] NEEDS DECISION: fix the parser here, or open an issue for the other team?
+
+Session "my-project-a1b2c3" is still working after 0s. Call `get_reply` again with `since` from the last line of this reply to read on, and to collect the answer when it is done.
+
+Pane:
+...
+
+since: 2026-11-28T12:06:14.518Z@1834567
+```
+
+The same call again, with the `since` it returned, while the session is still busy in a tool:
+
+```
+Session "my-project-a1b2c3" status: working
+
+Activity: turn running for 4m 20s · 38 tool calls · background agents: 1 launched in this turn
+
+Session "my-project-a1b2c3" is still working after 0s. The main conversation wrote no text after `since`. Call `get_reply` again with `since` from the last line of this reply to read on, and to collect the answer when it is done.
+
+Pane:
+...
+
+since: 2026-11-28T12:06:20.002Z@1836120
+```
+
+- **The first line is the session's status**, in the same words as `list_sessions`, so one pattern reads both.
+- **The activity line** says how long the prompt's turn has run (or ran), how many tool calls the main conversation made in it, and its background agents. While it runs: how many it launched in this turn, and how many Claude Code counted as running when the turn before it ended (some may have finished since). Once it ended: those running now. The elapsed time is measured on the dev server's clock.
+- **Each block** comes with its time. Text from a turn that a background agent's notification opened is marked `(notification turn)`, from a turn another agent's message opened `(message from another agent)`, from a turn a later prompt opened `(later prompt)`. The endings of those turns are blocks too; the note after the answer only counts the turns. Tool calls, tool results, and anything sub-agents write never appear.
+- **Prompts.** The prompts sent through this server are left out: you wrote them. A prompt from anywhere else comes as one short line, `[12:07:02] (prompt from claude.ai/code or the terminal) also update the README`. Claude Code writes both kinds the same way, so the server keeps a digest of each prompt it sends, in `~/.claude-rc-mcp/<id>.sent`, and leaves out the prompts whose text matches one of them.
+- **`since` is your read position.** Every reply ends on `since: <position>`: a time, then `@` and a place in the transcript (the byte where an entry starts, and `+<characters>` when one block longer than a whole reply was returned only in part). It is the last entry the reply read: the last block it returned, or a later entry without text (a tool call, say), so that the next call does not read that part again. When the size limit cut the blocks, it is the last block returned. Pass it back as `since` and the reply gives only what came after it. The same `since` always gives the same blocks, so a call that is cut or lost costs nothing: call again with the same value. Blocks written in the same millisecond each have a position of their own, so none is lost or repeated. A time alone (`2026-11-28T12:00:00Z`) works as well: the reply is then read from the prompt it answers, and gives the blocks after that prompt that are later than the time. A `since` whose place in the transcript no longer holds its entry (after a `/clear`, say) is taken the same way, by its time. Nothing is searched by time: a transcript is not in time order. A call that read nothing before its time ran out ends on the `since` it was given; without one, on the time of the send mark, or, with no mark either, on `1970-01-01T00:00:00.000Z`, which reads from the prompt as no `since` does. An error reply ends the same way, except that a `since` that cannot be parsed counts as none. The server keeps no read position of its own.
+- **The final answer.** When the turn has ended, a reply whose `since` is before the final answer returns it, whatever the size limit cut; one whose `since` is at or after it says that the answer was returned before. Without `since`, the reply gives everything since the prompt it answers, the answer included; text a running turn (one a notification opened, or a Yield) wrote between the paste and the moment it took the prompt in is left out. The answer comes after the blocks of its own turn and before those of the turns after it. A turn that ended with an API error is an error reply when the error is after `since`; from a `since` after it, the reply says that nothing about it is new.
+- **At most 8,000 characters of blocks per reply**, oldest first, counted as the reply shows them: each block with its time stamp, marks and separator. The activity line, the notes after the answer, the final answer (cut at 24,000 characters, with a note saying by how much), the pane and the `since` line come on top of that. When more is left, the reply says how many blocks and how many characters of text, and its `since` points at the last block it returned (inside a block, when one block alone is longer than the limit). When the cut comes before the final answer, a line before the answer says so too, and the `since` ends in `!<offset>`: the place of the final answer, which this reply returned. The next call with that `since` gives the rest, and says that the final answer was returned before instead of giving it again. A `since` without that ending gives the answer again, so a lost reply loses nothing.
+- **What one call reads.** The transcript is read from `since` to its end, in byte ranges of at most 8 MB. A call that has the turn's ending and a full reply of blocks (see the size limit above) stops reading there: its `since` is where the next call continues, and, as with a read the call's time cut short, the note on later turns says "at least" before its count, as turns in the part not read are not counted. Long tool results are cut down on the dev server before they are sent. When `since` is after the prompt, the part between them is scanned once per call on the dev server, and only the lines that open or end turns come back, with one line per run of tool calls that counts them for the activity line: what comes back follows the turns in that part, whatever its tool calls and the size of the session. The scan stays because it is what says where the prompt's turn ended and later turns began before `since`. The last turn openings and endings, and the latest prompt when nothing marks where it went in (no mark, a mark with its time alone, or the mark `start_session` writes), are read back from the end of the file, at most 64 MiB. Without `since`, the transcript is read from the prompt on, to its end or to a full reply: pass `since` when you poll. When the call's time ends before the end of the transcript, the reply says so, and its `since` lets the next call read on.
+- **Watching a working session for a question.** Call `get_reply` with `wait_seconds: 0` and the last `since` again and again. A call with a longer `wait_seconds` waits that long and does not return early when new text appears.
+- **Statuses of errors.** A reply that is an error (the resume failed, the session has no conversation id on record) opens on the status line too, in `list_sessions`' words, for example `not running (last active 3h ago), resumable`. A session that is being closed for good, or that cannot be archived from here, has the same words as in `list_sessions` too.
 
 #### How the answer is read back
 
@@ -153,7 +204,7 @@ This works because the per-session state lives in `~/.claude-rc-mcp/` on the dev
 
 ### `list_sessions`
 
-Lists the sessions with their URLs and mode, so you can tell which ones accept `send_prompt`: the running ones, and whether each is working, idle, waiting for input or stuck on a startup dialog (an idle or waiting one says since when, as `(last active 7h ago)`; one busy only with background agents says `working in the background: 2 background agents running, main conversation idle and accepting prompts`, and one whose main conversation waits on them in a `Yield` call says `working in the background: background agents or tasks running, main conversation waiting on them and accepting prompts`, both still starting with `working`), and the conversational ones that are no longer running (disconnected, or after a restart), with how long ago they were last active. Those stay listed, and resumable, for `SESSION_RETENTION_DAYS` (default 14) after their last activity. Then the session is closed for good, exactly like `stop_session` - archived at claude.ai/code first, then removed from the list - in the background, and the next `list_sessions` reports it. One archived when it was disconnected is simply removed. One that cannot be archived from here (the archive failed, its transcript is gone, a legacy server) stays listed as **NOT archived**, with the reason and its URL, until `stop_session` removes it.
+Lists the sessions with their URLs and mode, so you can tell which ones accept `send_prompt`: the running ones, and whether each is working, idle, waiting for input or stuck on a startup dialog (an idle or waiting one says since when, as `(last active 7h ago)`; one busy only with background agents says `working in the background: 2 background agents running, main conversation idle and accepting prompts`, and one whose main conversation waits on them in a `Yield` call says `working in the background: background agents or tasks running, main conversation waiting on them and accepting prompts`, both still starting with `working`), and the conversational ones that are no longer running (disconnected, or after a restart), with how long ago they were last active, measured on the dev server's clock, as the times in a `get_reply` are. Those stay listed, and resumable, for `SESSION_RETENTION_DAYS` (default 14) after their last activity. Then the session is closed for good, exactly like `stop_session` - archived at claude.ai/code first, then removed from the list - in the background, and the next `list_sessions` reports it. One archived when it was disconnected is simply removed. One that cannot be archived from here (the archive failed, its transcript is gone, a legacy server) stays listed as **NOT archived**, with the reason and its URL, until `stop_session` removes it.
 
 ### `stop_session` and `disconnect_session`
 
