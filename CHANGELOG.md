@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.1 - 2026-11-28
+
+### Added
+
+- `credentials.js` prints the OAuth `client_id` and `client_secret` from the `MCP_SECRET` in its environment: `kubectl exec -n claude-rc-mcp-ns deploy/claude-rc-mcp -- node credentials.js` (the names of the example manifest), `docker exec <container> node credentials.js`, or `node --env-file=.env credentials.js`. The secret is never typed, so it is in neither the shell history nor `ps`. The image ships the script, and the server derives the credentials with it.
+
+### Fixed
+
+- The server wrote the `client_id` and `client_secret` to its log on startup, so they were in `kubectl logs`, and the `client_id` on each `/authorize` and token exchange. It now writes neither, in whole or in part. The startup banner says to run `node credentials.js` instead, and gives the port it listens on.
+- Errors that quote their input no longer reach the log with it. A malformed request body (a `/token` body holds `client_secret`) is logged as method, path, status, error type and error code (when it has one), and a reply already started is dropped with the connection rather than logged with a stack, and the reply is `{"error":"invalid_request"}` in place of Express's page with the stack. A token store that does not parse is logged by the error's name: the parse error quoted the file, which holds tokens and the client id.
+- The activity line said "background agents: 0 launched in this turn" while an agent of that turn ran in the background. Claude Code runs agents in the background by default, with no `run_in_background` in the call's input, so an agent call now counts as launched in the background when its tool result says so (`isAsync`, `status: "async_launched"`), and still when its input has `run_in_background`. The stubs of long tool calls and tool results keep the call's id and that marker, also when the call is before `since` and its result after it. The other places that speak of background agents (`list_sessions`, the notes after an answer) read Claude Code's own counts, and did not change.
+
 ## 1.6.0 - 2026-11-28
 
 ### Added

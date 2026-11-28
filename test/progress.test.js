@@ -533,8 +533,8 @@ test("long lines nothing reads in full go out as stubs; the text of the main con
     const entries = awkEntries(out);
     assert.deepEqual(entries.map((e) => e[OFF]), offsets(lines).slice(0, 5));
     assert.ok(out.length < BIG_LINE_BYTES * 3 + 2000, String(out.length));
-    assert.deepEqual(entries[0].message.content, [{ type: "tool_result" }]);
-    assert.deepEqual(entries[1].message.content, [{ type: "tool_use", name: "Bash", background: false }]);
+    assert.deepEqual(entries[0].message.content, [{ type: "tool_result", tool_use_id: "u1", async: false }]);
+    assert.deepEqual(entries[1].message.content, [{ type: "tool_use", id: "u2", name: "Bash", background: false }]);
     assert.equal(entries[2].message.content[0].text, `TEXT ${big}`);
     assert.equal(entries[3].isSidechain, true);
     assert.equal(entries[4].type, "other");
@@ -570,13 +570,106 @@ test("the index before since sends one line per run of tool calls, and the activ
   assert.match(activityLine({ turn: t, state: "done", live: { status: "idle" }, window: 30, tools }), / · 2 tool calls · /);
 });
 
+// agent-async.jsonl is a real Agent call and its tool result (Claude Code
+// 2.1.332), made anonymous: the input has no `run_in_background`, as the CLI
+// runs agents in the background by default, and the result says
+// `isAsync: true`, `status: "async_launched"`. Real ones are some 6 KB long,
+// past BIG_LINE_BYTES, so the prompt is made as long.
+const ASYNC = fixture("agent-async.jsonl").trim().split("\n").map((l) => {
+  const e = JSON.parse(l);
+  const long = `${"Count the files in the test folder and report the number. ".repeat(60)}`;
+  if (e.type === "assistant") e.message.content[0].input.prompt = long;
+  else { e.toolUseResult.prompt = long; e.message.content[0].content[0].text += long; }
+  return JSON.stringify(e);
+});
+const ASYNC_ID = JSON.parse(ASYNC[0]).message.content[0].id;
+
+test("an agent call counts as launched in the background by its result's async marker, with no run_in_background", async () => {
+  // N: "background agents: 0 launched in this turn" while the agent the turn launched ran.
+  assert.ok(ASYNC.every((l) => l.length > BIG_LINE_BYTES));
+  assert.equal("run_in_background" in JSON.parse(ASYNC[0]).message.content[0].input, false);
+  const head = jsonl([human(at(1))]);
+  const tail = jsonl([ranTool(at(3), 1), toolResult(at(3), 1), said(at(4), "MID")]);
+  const lines = [...head, ...ASYNC, ...tail];
+  const off = offsets(lines);
+  const launched = /background agents: 1 launched in this turn\n/;
+  // Read whole in the window: both long lines go out as stubs, which keep the call's id and the marker.
+  fakeServer(lines, busyNow(), { sent: ["go"] });
+  assert.match((await getReply()).text, launched);
+  // Read in index form before since: the run counts it.
+  fakeServer(lines, busyNow(), { sent: ["go"] });
+  let index = "";
+  hook = async (command) => {
+    if (!command.includes("@@INDEX:")) return null;
+    const r = runFake(command);
+    index = r.stdout;
+    return r;
+  };
+  assert.match((await getReply({ since: `${at(4)}@${off[lines.length - 1]}` })).text, launched);
+  assert.match(index, /^@TOOLS \d+ 2 1$/m);
+  // The call before since, its result after it: the result in the window decides.
+  fakeServer(lines, busyNow(), { sent: ["go"] });
+  hook = null;
+  assert.match((await getReply({ since: `2026-11-28T15:00:02.100Z@${off[2]}` })).text, launched);
+  // A short result, kept whole, is marked by compactEntry from its toolUseResult.
+  const short = JSON.parse(fixture("agent-async.jsonl").trim().split("\n")[1]);
+  assert.deepEqual(compactEntry(short).message.content, [{ type: "tool_result", tool_use_id: ASYNC_ID, async: true }]);
+});
+
+test("the async marker is found past braces in the result's strings, and not in quoted text", () => {
+  const pad = "x".repeat(BIG_LINE_BYTES);
+  const result = (content, tur) => JSON.stringify({ ...toolResult(at(3), 1, content), toolUseResult: tur });
+  const dir = mkdtempSync(join(tmpdir(), "rc-mcp-async-"));
+  try {
+    const marked = (...lines) => {
+      writeFileSync(join(dir, "t.jsonl"), `${lines.join("\n")}\n`);
+      const size = Buffer.byteLength(lines.join("\n")) + 1;
+      const out = execFileSync("bash", ["-c", awkRange(0, size)], { encoding: "utf-8", env: { PATH: process.env.PATH, TR: join(dir, "t.jsonl") } });
+      return awkEntries(out).map((e) => e.message.content[0].async);
+    };
+    const quoted = `{"status":"async_launched","isAsync":true}`;
+    assert.deepEqual(marked(
+      result(pad, { prompt: "if (x) { y }", isAsync: true, status: "async_launched" }),
+      result(pad, { prompt: "}{", status: "async_launched" }),
+      result(pad, { stdout: `echo '${quoted}'`, stderr: "" }),
+      result(`${pad} ${quoted}`, { stdout: "", interrupted: false }),
+    ), [true, true, false, false]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("compactEntry marks a tool result async only when it is the entry's only one", () => {
+  const two = { ...entry("user", [
+    { type: "tool_result", tool_use_id: "a", content: "x" }, { type: "tool_result", tool_use_id: "b", content: "x" },
+  ], { timestamp: at(3) }), toolUseResult: { isAsync: true, status: "async_launched" } };
+  assert.deepEqual(compactEntry(two).message.content.map((b) => b.async), [false, false]);
+  const one = { ...toolResult(at(3), "a"), toolUseResult: { isAsync: true, status: "async_launched" } };
+  assert.deepEqual(compactEntry(one).message.content.map((b) => b.async), [true]);
+});
+
+test("an agent call whose result has no async marker ran in the foreground, unless its input asked for the background", () => {
+  const call = (input) => entry("assistant", [{ type: "tool_use", id: "ua", name: "Agent", input }], { timestamp: at(2), message: { stop_reason: "tool_use" } });
+  const result = (tur) => ({ ...toolResult(at(2), "a"), ...(tur && { toolUseResult: tur }) });
+  const line = (entries) => {
+    const turn = turnAfter([human(at(1)), ...entries].map(compactEntry).map((e, i) => Object.assign(e, { [OFF]: i * 10 })), at(0));
+    return activityLine({ turn, entries: turn.entries, state: "running", live: { status: "busy" } });
+  };
+  assert.match(line([call({ prompt: "p" }), result({ status: "completed" })]), /background agents: 0 launched/);
+  // An older CLI: the flag in the input, and a result that may not say it; counted once either way.
+  assert.match(line([call({ prompt: "p", run_in_background: true }), result({ status: "completed" })]), /background agents: 1 launched/);
+  assert.match(line([call({ prompt: "p", run_in_background: true }), result({ isAsync: true, status: "async_launched" })]), /background agents: 1 launched/);
+  // No result yet: the input decides.
+  assert.match(line([call({ prompt: "p" })]), /background agents: 0 launched/);
+});
+
 test("compactEntry drops the tool's output a second time, and keeps each block's place", () => {
   const raw = parseJsonl(fixture("tool-result.jsonl"));
   const [thinking, call, result] = raw.map(compactEntry);
   assert.equal("toolUseResult" in result, false);
   assert.ok("toolUseResult" in raw[2]);
   assert.deepEqual(thinking.message.content, [{ type: "thinking" }]);
-  assert.deepEqual(result.message.content, [{ type: "tool_result", tool_use_id: "toolu_01U7z6haA3rTiiEdhyFrSLkF" }]);
+  assert.deepEqual(result.message.content, [{ type: "tool_result", tool_use_id: "toolu_01U7z6haA3rTiiEdhyFrSLkF", async: false }]);
   assert.deepEqual(call.message.content[0], { type: "tool_use", id: raw[1].message.content[0].id, name: "Write", background: false });
   // A model may pass the background flag as a string; the CLI takes it, and so does the count.
   const agent = compactEntry(JSON.parse(P_LINES[2]));

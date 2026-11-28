@@ -10,8 +10,9 @@ credentials derived from `MCP_SECRET`.
 
 ## Stack
 
-- Node.js 24 (ESM; `.nvmrc`, same as the image and CI), single file: `server.js` (importable: it only exits on missing
-  config and listens when run as the entry point, so the tests can load it)
+- Node.js 24 (ESM; `.nvmrc`, same as the image and CI), one file of server code: `server.js` (importable: it only exits on missing
+  config and listens when run as the entry point, so the tests can load it), plus `credentials.js`, the OAuth
+  client credentials (imported by the server, and a script that prints them)
 - `@modelcontextprotocol/sdk` — MCP protocol, OAuth handlers, Streamable HTTP transport
 - `ssh2` — SSH client
 - `express` — HTTP server
@@ -21,6 +22,7 @@ credentials derived from `MCP_SECRET`.
 
 ```
 server.js          — All server code (OAuth provider, SSH helper, MCP tools, Express app)
+credentials.js     - client_id / client_secret from MCP_SECRET; `node credentials.js` prints them
 test/              — Unit tests (node:test) of the pure parts, with pane fixtures
 scripts/e2e.mjs    — End-to-end check of every tool against a local instance
 eslint.config.js   — Lint config (recommended rules)
@@ -421,7 +423,12 @@ node --env-file=.env server.js
   "being closed for good" or "NOT archived" where `expiryAction` does, also for
   one that exits during the call), and an activity line (`activityLine`)
   follows: how long the anchor's turn has run, its tool calls, and its
-  background agents. While it runs: those it launched, and the count the CLI
+  background agents. While it runs: those it launched (an agent call whose
+  tool result's `toolUseResult` says `isAsync` / `status: "async_launched"`,
+  the CLI's default with no flag in the input, or whose input has
+  `run_in_background`; the transcript stubs keep the call id and that marker,
+  and a call before `since` without either comes back as `@AGENT` for its
+  result in the window), and the count the CLI
   recorded when the turn before it ended (the last `turn_duration` before it,
   read back from the end once per call, with the newer ones from the pages);
   once it ended, those running now. A turn another input superseded is over,
@@ -573,8 +580,21 @@ node --env-file=.env server.js
 - **OAuth 2.1 file-persisted** — tokens stored in `TOKEN_STORE_PATH` via `TokenStore`.
   Single-instance store; clients survive pod restarts if the path is on a volume.
 - **Fixed client credentials** — `client_id` / `client_secret` derived from
-  `MCP_SECRET` via SHA-256. No dynamic registration: `/register` is not served,
-  so the credentials are pasted by hand into the connector's settings.
+  `MCP_SECRET` via SHA-256 (`credentials.js`). No dynamic registration:
+  `/register` is not served, so the credentials are pasted by hand into the
+  connector's settings.
+- **Credentials never reach the logs** - pod logs are read by more people and
+  tools than the secret, so no `console.*` call names `client_id` or
+  `client_secret`, in whole or in part. Errors that quote their input are
+  logged by type only: a body parser's error quotes the request body (a
+  `/token` body holds `client_secret`), so the last Express error handler logs
+  method, path, status and `err.type`, and a token store that does not parse is
+  logged by the error's name. `kubectl exec -n claude-rc-mcp-ns
+  deploy/claude-rc-mcp -- node credentials.js` prints them in the caller's
+  terminal from the pod's own `MCP_SECRET`, so the secret is never typed.
+  `test/credentials.test.js` runs a server with a dummy secret through the
+  OAuth flow and broken requests and checks its output for an 8-character
+  prefix of each.
 - **Rotating `MCP_SECRET` revokes everything** — on startup the token store drops
   codes and tokens issued to the previous `client_id`.
 - **Shell-injection hardening** — `name`, `path` and `id` are strictly validated
@@ -615,9 +635,9 @@ curl http://localhost:3000/.well-known/oauth-authorization-server
 
 To exercise the tools end to end, run the server against the dev server with a
 pre-seeded `TOKEN_STORE_PATH` (`{"tokens":{"t":{"clientId":"<id>","scopes":[],"expiresAt":9999999999999}},"codes":{}}`,
-where `<id>` is the instance's own client id - the first 36 hex characters of
-`sha256("<MCP_SECRET>:client_id")` - since a token for any other client id is
-revoked at startup) and call it with the SDK's `Client` + `StreamableHTTPClientTransport`, passing
+where `<id>` is the instance's own client id - the `client_id` line of
+`node credentials.js` with the instance's dummy `MCP_SECRET` in its environment -
+since a token for any other client id is revoked at startup) and call it with the SDK's `Client` + `StreamableHTTPClientTransport`, passing
 `Authorization: Bearer t`. Its SSH target is the dev server itself
 (`SSH_HOST=127.0.0.1`), so it needs a key in `~/.ssh/authorized_keys`; the
 production key is not on the dev server, so use a throwaway one limited to

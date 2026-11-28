@@ -299,7 +299,13 @@ npm run e2e      # every tool against a local instance on the dev server - see C
 ## Claude.ai Connector Setup
 
 1. Deploy with HTTPS (e.g. behind a Cloudflare Tunnel or any reverse proxy).
-2. Check the server logs for `client_id` and `client_secret` (printed on startup).
+2. Get the `client_id` and `client_secret`. The server never writes them to its logs; `credentials.js` prints them from the `MCP_SECRET` in its environment, in your terminal only. With the example Kubernetes manifest (adjust the namespace and deployment names to yours):
+
+   ```bash
+   kubectl exec -n claude-rc-mcp-ns deploy/claude-rc-mcp -- node credentials.js
+   ```
+
+   With Docker, `docker exec <container> node credentials.js`; with Node.js, `node --env-file=.env credentials.js` in the clone. The secret stays in the container or the `.env` file, so it is in neither your shell history nor `ps`.
 3. Go to [claude.ai/settings/connectors](https://claude.ai/settings/connectors) → **Add custom connector**.
 4. Enter the URL `https://your-domain.com/mcp`, open **Advanced settings** and paste the `client_id` / `client_secret` there. They have to be entered by hand: the server does not support dynamic client registration, so a connector added without them cannot link.
 5. The connector links automatically and is available in conversations and scheduled tasks.
@@ -309,6 +315,7 @@ npm run e2e      # every tool against a local instance on the dev server - see C
 OAuth 2.1, same model as a small set of self-hosted MCP connectors:
 
 - **Fixed client credentials** — `client_id` / `client_secret` derived deterministically from `MCP_SECRET` via SHA-256. No dynamic client registration (`/register` is neither served nor advertised), no user database: the credentials only reach a client by being pasted into its settings.
+- **Credentials stay out of the logs**: no startup line, request log or error message holds them, in whole or in part, and errors that would quote a request body (a malformed `/token` body, say) or the token store are logged by their type only. `node credentials.js` prints them on demand (see [Claude.ai Connector Setup](#claudeai-connector-setup)).
 - **Rotating `MCP_SECRET` revokes everything**: on startup, codes and tokens issued to the previous `client_id` are dropped from the token store, and a bearer token of another client is refused.
 - **Revocation**: `POST /revoke` (RFC 7009) revokes an access or refresh token, only when it belongs to the authenticated client.
 - **Auto-approve `/authorize`** — security comes from the fixed credentials: only someone with `MCP_SECRET` can derive valid ones.

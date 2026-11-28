@@ -7,6 +7,7 @@ import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import express from "express";
 import { Client as SSHClient } from "ssh2";
 import { z } from "zod";
+import { clientCredentials } from "./credentials.js";
 
 // --- Configuration ---
 
@@ -44,7 +45,7 @@ const SESSION_RETENTION_DAYS = parseFloat(process.env.SESSION_RETENTION_DAYS || 
 // Where the per-session records live on the dev server (default ~/.claude-rc-mcp). A second
 // instance - a test one - needs its own, or it would manage the first one's sessions.
 const REMOTE_STATE_DIR = process.env.REMOTE_STATE_DIR || "";
-const VERSION = "1.6.0";
+const VERSION = "1.6.1";
 
 // Run as the server, or imported by the tests for its pure functions - which
 // must not exit on missing configuration nor open a port.
@@ -70,8 +71,8 @@ const sshPrivateKey = !SSH_PRIVATE_KEY || SSH_PRIVATE_KEY.includes("PRIVATE KEY"
 
 // --- OAuth 2.1 Provider (file-persisted, survives pod restarts) ---
 
-const FIXED_CLIENT_ID = createHash("sha256").update(`${MCP_SECRET}:client_id`).digest("hex").slice(0, 36);
-const FIXED_CLIENT_SECRET = createHash("sha256").update(`${MCP_SECRET}:client_secret`).digest("hex");
+// Never logged, not even in part: `node credentials.js` prints them for the connector's settings.
+const { clientId: FIXED_CLIENT_ID, clientSecret: FIXED_CLIENT_SECRET } = clientCredentials(MCP_SECRET);
 
 class TokenStore {
   constructor(filePath) {
@@ -86,7 +87,8 @@ class TokenStore {
         this.data = JSON.parse(readFileSync(this.filePath, "utf-8"));
       }
     } catch (err) {
-      console.warn(`[tokenstore] Failed to load ${this.filePath}: ${err.message}, starting fresh`);
+      // The name only: a JSON parse error quotes the file, which holds tokens and the client id.
+      console.warn(`[tokenstore] Failed to load ${this.filePath}: ${err.code || err.name}, starting fresh`);
       this.data = { tokens: {}, codes: {} };
     }
     this._dropForeign();
@@ -158,7 +160,7 @@ class OAuthProvider {
   }
 
   async authorize(client, params, res) {
-    console.log(`[oauth] authorize: client=${client.client_id} redirect=${params.redirectUri}`);
+    console.log(`[oauth] authorize: redirect=${params.redirectUri}`);
     const code = randomUUID();
     this.store.setCode(code, { client, params, createdAt: Date.now() });
 
@@ -177,7 +179,7 @@ class OAuthProvider {
   }
 
   async exchangeAuthorizationCode(client, code, _codeVerifier) {
-    console.log(`[oauth] exchangeCode: client=${client.client_id} code=${code.slice(0, 8)}...`);
+    console.log("[oauth] exchangeCode");
     const data = this.store.getCode(code);
     if (!data) throw new Error("Invalid authorization code");
     if (data.client.client_id !== client.client_id) throw new Error("Client mismatch");
@@ -1274,6 +1276,13 @@ const READ_BUDGET_MS = 120000;
  * is how a turn ended. The tool calls between two inputs come out as one line,
  * "@TOOLS <offset of the first> <calls> <background agents launched>", so
  * what the range sends back follows its turns, whatever the number of tool calls.
+ * An agent call is launched in the background when its tool result says so
+ * (`toolUseResult` with `isAsync` or `status: "async_launched"`; the CLI
+ * runs agents in the background by default, with no `run_in_background` in the
+ * input) or its input has `run_in_background`. An agent call of the range with
+ * neither, and no result in the range, comes out as "@AGENT <offset> <id>",
+ * for its result in the window to decide. A long tool result's stub keeps its
+ * `tool_use_id` and that marker (`async`).
  * A synthetic assistant line that is no API error ("No response requested.")
  * is not in the main chain, so it never stands for the entry before an input.
  *
@@ -1293,13 +1302,26 @@ function tname(l,   n) {
   if (!match(l, /"type":"tool_use","id":"[^"]*","name":"[^"]*"/)) return ""
   n = substr(l, RSTART, RLENGTH); sub(/.*"name":"/, "", n); sub(/"$/, "", n); return n
 }
+function tid(l,   n) {
+  if (!match(l, /"type":"tool_use","id":"[^"]*"/)) return ""
+  n = substr(l, RSTART, RLENGTH); sub(/.*"id":"/, "", n); sub(/"$/, "", n); return n
+}
+function tuid(l) { return match(l, /"tool_use_id":"[^"]*"/) ? substr(l, RSTART + 15, RLENGTH - 16) : "" }
 function isbg(l) { return has(l, "\"run_in_background\":true") || has(l, "\"run_in_background\":\"true\"") }
+function isasync(l,   p) {
+  p = index(l, "\"toolUseResult\":{")
+  return p > 0 && match(substr(l, p + 17, 300), /"(status":"async_launched"|isAsync":true)/) > 0
+}
 function tool(l, t,   n) {
   n = tname(l)
   if (n == "") return "{\"type\":\"assistant\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"assistant\",\"content\":[]}}"
-  return "{\"type\":\"assistant\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"" n "\",\"background\":" (isbg(l) ? "true" : "false") "}]}}"
+  return "{\"type\":\"assistant\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" tid(l) "\",\"name\":\"" n "\",\"background\":" (isbg(l) ? "true" : "false") "}]}}"
 }
-function runs() { if (nt) print "@TOOLS " ft " " nt " " nb; nt = 0; nb = 0 }
+function runs(   k) {
+  for (k in agbg) { if (agbg[k]) nb++; else if (!(k in answered)) print "@AGENT " agoff[k] " " k }
+  if (nt) print "@TOOLS " ft " " nt " " nb
+  nt = 0; nb = 0; split("", agbg); split("", agoff); split("", answered)
+}
 {
   s = o; o += length($0) + 1
   if (skip) { skip = 0; next }
@@ -1311,11 +1333,16 @@ function runs() { if (nt) print "@TOOLS " ft " " nt " " nb; nt = 0; nb = 0 }
     j = long && !has($0, "{\"type\":\"text\",\"text\":") ? tool($0, t) : $0
     if (!idx) { print rec(s, t, j); next }
     if (has($0, "\"model\":\"<synthetic>\"") && !has($0, "\"isApiErrorMessage\":true")) next
-    if (has($0, "\"type\":\"tool_use\"")) { if (!nt) ft = s; nt++; n = tname($0); if ((n == "Agent" || n == "Task") && isbg($0)) nb++ }
+    if (has($0, "\"type\":\"tool_use\"")) {
+      if (!nt) ft = s; nt++; n = tname($0)
+      if (n == "Agent" || n == "Task") { k = tid($0); if (k == "") nb += isbg($0); else { agbg[k] = isbg($0); agoff[k] = s } }
+    }
     pend = rec(s, t, j); next
   }
   if (role == "user" && has($0, "\"type\":\"tool_result\"")) {
-    j = long ? "{\"type\":\"user\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\"}]}}" : $0
+    k = tuid($0)
+    if (idx && (k in agbg)) { answered[k] = 1; if (isasync($0)) agbg[k] = 1 }
+    j = long ? "{\"type\":\"user\",\"timestamp\":\"" t "\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"" k "\",\"async\":" (isasync($0) ? "true" : "false") "}]}}" : $0
     if (idx) pend = rec(s, t, j); else print rec(s, t, j)
     next
   }
@@ -2297,7 +2324,7 @@ async function waitForReply(S, id, meta, { timeoutMs, sid, budgetEnd = Date.now(
       skip = false;
       durationsRead = null;
       entries = [];
-      at = { ...at, window: 0, anchor: 0, exact: false, sinceTime: since?.iso || null, tools: [] };
+      at = { ...at, window: 0, anchor: 0, exact: false, sinceTime: since?.iso || null, tools: [], agentCalls: [] };
       fromPaste = false;
       meta = { ...meta, sessionId: sid };
       // A few bytes with a short timeout that ends within POLL_GRACE_MS of the call's budget, none past it; a miss is harmless, as the next call records the new conversation too (followConversation).
@@ -2345,7 +2372,7 @@ async function waitForReply(S, id, meta, { timeoutMs, sid, budgetEnd = Date.now(
       : stoppedStatus(meta, mtimeMs(out.MTIME), now, url);
     const done = (result) => ({
       ...result, pane, turn, activity, live, status, sid, entries, window: at.window, exact: at.exact, sinceTime: at.sinceTime,
-      tools: at.tools, readTo: cursor, fileEnd, lastSeen, found, now, markAt: markIso, capped: at.anchorCapped,
+      tools: at.tools, agentCalls: at.agentCalls, readTo: cursor, fileEnd, lastSeen, found, now, markAt: markIso, capped: at.anchorCapped,
     });
     const notesAfter = () => afterNotes(turn, activity, { since, exact: at.exact, sinceTime: at.sinceTime, partial: cursor < fileEnd });
     // A call that ends before the next page with an ending in view gives it:
@@ -2546,17 +2573,23 @@ async function locate(S, id, sid, { mark, since, budgetEnd }) {
   const index = awkEntries(out.INDEX).filter((e) => isTurnDuration(e) || mainChain([e]).length);
   const tools = [...(out.INDEX || "").matchAll(/^@TOOLS (\d+) (\d+) (\d+)$/gm)]
     .map((m) => ({ offset: Number(m[1]), calls: Number(m[2]), agents: Number(m[3]) }));
+  const agentCalls = [...(out.INDEX || "").matchAll(/^@AGENT (\d+) (\S+)$/gm)].map((m) => ({ offset: Number(m[1]), id: m[2] }));
   return {
     size, anchor: a.n, anchorCapped: a.flag === "capped", window: w.n,
     exact: w.flag === "exact", sinceTime: since && w.flag !== "exact" ? since.iso : null,
-    index, tools, durations: out.DURATIONS ?? null,
+    index, tools, agentCalls, durations: out.DURATIONS ?? null,
   };
 }
 
-/** The tools that launch an agent; with `run_in_background` it runs on after the call. */
+/**
+ * The tools that launch an agent. It runs on after the call when its result
+ * says so (asyncLaunch: the CLI's default, with no flag in the input) or the
+ * input has `run_in_background`.
+ */
 const AGENT_TOOLS = new Set(["Agent", "Task"]);
 // Models also pass the flag as the string "true", and the CLI takes it.
 const inBackground = (input) => input?.run_in_background === true || input?.run_in_background === "true";
+const asyncLaunch = (toolUseResult) => toolUseResult?.isAsync === true || toolUseResult?.status === "async_launched";
 
 /**
  * What waitForReply keeps of an entry: each tool call cut down to its name
@@ -2566,7 +2599,8 @@ const inBackground = (input) => input?.run_in_background === true || input?.run_
  * here reads them, and a long turn read in pages would otherwise hold every
  * file it wrote and every output it read. What the turn logic reads stays:
  * types, timestamps, origins, text, the tool_use blocks' name and flag, and
- * the id of each tool result.
+ * the id of each tool result, with whether it launched an agent in the
+ * background (`async`, from `toolUseResult`).
  */
 function compactEntry(e) {
   if (!e || typeof e !== "object") return e;
@@ -2574,10 +2608,12 @@ function compactEntry(e) {
   delete rest.toolUseResult;
   const content = e.message?.content;
   if (!Array.isArray(content)) return rest;
+  // One toolUseResult per entry: it belongs to a block only when there is one.
+  const single = content.filter((b) => b?.type === "tool_result").length === 1;
   const blocks = content.map((b) => {
     if (b?.type === "thinking" || b?.type === "redacted_thinking") return { type: b.type };
     if (b?.type === "tool_use") return { type: "tool_use", id: b.id, name: b.name, background: b.background ?? inBackground(b.input) };
-    return b?.type === "tool_result" ? { type: "tool_result", tool_use_id: b.tool_use_id } : b;
+    return b?.type === "tool_result" ? { type: "tool_result", tool_use_id: b.tool_use_id, async: b.async ?? (single && asyncLaunch(e.toolUseResult)) } : b;
   });
   // The rest spread keeps OFF and TS: it copies an object's own symbol keys too.
   return { ...rest, message: { ...e.message, content: blocks } };
@@ -2808,7 +2844,10 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
  * once it ended, those running now, when the status says so. Null before the
  * turn has started. The calls before the window are counted by locate's
  * index (`tools`: one run per stretch between two inputs, within the turn's
- * bytes), those in it from its entries.
+ * bytes), those in it from its entries. An agent call counts as launched in
+ * the background by its tool result's marker, else by `run_in_background`
+ * (see AGENT_TOOLS); one before the window with neither and no result there
+ * (`agentCalls`) by a result in the window.
  */
 function activityLine(result, now = Date.now()) {
   const turn = result.turn;
@@ -2821,6 +2860,10 @@ function activityLine(result, now = Date.now()) {
   const to = turn.later?.length ? offsetOf(turn.later[0].entries[0]) : Infinity;
   const runs = (result.tools || []).filter((r) => r.offset >= from && r.offset < to);
   const calls = blocks.length + runs.reduce((n, r) => n + r.calls, 0);
+  // Every tool result read that says its agent call launched in the background, by the id of the call.
+  const launchedIds = new Set((result.entries || turn.entries)
+    .flatMap((e) => (Array.isArray(e.message?.content) ? e.message.content : []))
+    .filter((b) => b?.type === "tool_result" && b.async && b.tool_use_id).map((b) => b.tool_use_id));
   // A turn another input superseded is over, whatever state the session is in now.
   const running = !turn.outcome && !turn.superseded && STILL_RUNNING.has(result.state);
   const last = turn.entries.at(-1)?.timestamp;
@@ -2828,8 +2871,9 @@ function activityLine(result, now = Date.now()) {
   const parts = [running ? `turn running for ${took}` : `turn ran for ${took}`, plural(calls, "tool call")];
   const activity = result.activity;
   if (running) {
-    const launched = blocks.filter((b) => AGENT_TOOLS.has(b.name) && (b.background ?? inBackground(b.input))).length +
-      runs.reduce((n, r) => n + r.agents, 0);
+    const launched = blocks.filter((b) => AGENT_TOOLS.has(b.name) && (launchedIds.has(b.id) || (b.background ?? inBackground(b.input)))).length +
+      runs.reduce((n, r) => n + r.agents, 0) +
+      (result.agentCalls || []).filter((c) => c.offset >= from && c.offset < to && launchedIds.has(c.id)).length;
     const before = activity?.agents || 0;
     parts.push(
       `background agents: ${launched} launched in this turn` + (before ? `, ${before} running when the turn before it ended` : "")
@@ -3966,15 +4010,29 @@ app.delete("/mcp", authMiddleware, async (req, res) => {
   }
 });
 
-if (IS_MAIN) app.listen(PORT, "0.0.0.0", () => {
-  console.log(`claude-code-rc-mcp listening on :${PORT}`);
-  console.log(`OAuth issuer:        ${SERVER_URL}`);
-  console.log(`OAuth client_id:     ${FIXED_CLIENT_ID}`);
-  console.log(`OAuth client_secret: ${FIXED_CLIENT_SECRET}`);
-  console.log(`MCP endpoint:        ${SERVER_URL}/mcp (Streamable HTTP)`);
-  console.log(`SSH target:          ${SSH_USER}@${SSH_HOST}:${SSH_PORT}`);
-  console.log(`Projects base dir:   ${PROJECTS_BASE_DIR}`);
-});
+// In place of Express's own handler, which logs the error's stack: a body
+// parser's error quotes the body, and a /token body holds client_secret.
+// Logs the error's type or name and its code, never its message, body or headers.
+// With the reply already started, the connection is dropped: next(err) would
+// reach Express's handler, which logs the stack.
+function httpErrorHandler(err, req, res, _next) {
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  console.error(`[http] ${req.method} ${req.path}: ${status} ${err?.type || err?.name || "error"}${err?.code ? ` ${err.code}` : ""}`);
+  if (res.headersSent) return req.socket.destroy();
+  res.status(status).json({ error: status < 500 ? "invalid_request" : "server_error" });
+}
+app.use(httpErrorHandler);
+
+if (IS_MAIN) {
+  const listener = app.listen(PORT, "0.0.0.0", () => {
+    console.log(`claude-code-rc-mcp listening on :${listener.address().port}`);
+    console.log(`OAuth issuer:        ${SERVER_URL}`);
+    console.log("OAuth client:        run `node credentials.js` in this container for client_id and client_secret");
+    console.log(`MCP endpoint:        ${SERVER_URL}/mcp (Streamable HTTP)`);
+    console.log(`SSH target:          ${SSH_USER}@${SSH_HOST}:${SSH_PORT}`);
+    console.log(`Projects base dir:   ${PROJECTS_BASE_DIR}`);
+  });
+}
 
 // For the tests: the parts that need neither SSH nor a running server.
 export {
@@ -3985,7 +4043,7 @@ export {
   parseEngine, mainActivity, afterNotes, parseShells, parsePending, restoredDraft, clearDraftPairs,
   stillRunning, activitySections, activityOf, sectionMarker, splitSections, readPage,
   waitForReply, setExecForTests, parseYield, waitingInYield,
-  compactEntry, progressItems, selectBlocks, buildProgress, activityLine, duration, awkEntries, awkRange, locate,
+  compactEntry, progressItems, selectBlocks, buildProgress, activityLine, duration, awkEntries, awkRange, locate, httpErrorHandler,
   parseSince, formatSince, FROM_THE_PROMPT, promptKey, promptDigest, sentDigests, OFF, TS,
   renderShown, cutText, clip, waitBudget, stoppedStatusText, stoppedStatus, statusWords, pollTimeout, createMcpServer,
   MAX_PROGRESS_CHARS, MAX_CALL_MS, MAX_REPLY_CHARS, POLL_GRACE_MS, POLL_TIMEOUT_MS, MAX_READ_BYTES, BIG_LINE_BYTES, LOCAL_SCAN_BYTES,
